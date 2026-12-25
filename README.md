@@ -42,24 +42,28 @@
 ## 目录
 
 ```
-Package.swift                  # 11 个 library + 5 个 test target，iOS 26 / macOS 26
-Packages/<Module>/...          # SPM 模块源码
-Tests/...                      # 48 个 XCTest 单测
-Apps/DemoApp/                  # 可运行示例 App（Xcode 工程 + 源码 + 工程生成脚本）
+Package.swift                          # 11 个 library + 5 个 test target，iOS 26 / macOS 26
+Packages/<Module>/Sources/<Module>/... # SPM 模块源码
+Tests/...                              # 48 个 XCTest 单测
+Apps/DemoApp/                          # 可运行示例 App（Xcode 工程 + 源码 + 工程生成脚本）
+docs/PRD.md                            # 产品需求与端到端验收清单（PRD）
+AGENTS.md                              # AI 辅助开发约定与架构要点
 ```
+
+产品需求、里程碑与手工端到端验收清单见 [docs/PRD.md](docs/PRD.md)；AI 辅助开发约定见 [AGENTS.md](AGENTS.md)。
 
 ## 构建与测试
 
-本机工具链（Xcode 27.3 的嵌套沙箱环境）会拦截 `swift-plugin-server`，导致 SwiftData / Observation 宏报 `malformed response`。因此本机命令统一带 `-disable-sandbox`：
+本机工具链（Xcode 27.3 的嵌套沙箱环境）会在两层沙箱拦截 SwiftPM / 宏插件：外层 `sandbox-exec` 拦截 manifest 编译（`swift test` 需带 SwiftPM 参数 `--disable-sandbox`），内层宏沙箱拦截 `swift-plugin-server` 导致 SwiftData / Observation 宏报 `malformed response`（编译目标需 `-Xfrontend -disable-sandbox`）。因此本机命令两层都关闭：
 
 ```bash
 cd ~/project/ios-starter
 
 # 编译 SPM 包（macOS 目标）
-swift build -Xswiftc -Xfrontend -Xswiftc -disable-sandbox
+swift build --disable-sandbox -Xswiftc -Xfrontend -Xswiftc -disable-sandbox
 
 # 运行全部单元测试（48 个）
-swift test -Xswiftc -Xfrontend -Xswiftc -disable-sandbox
+swift test --disable-sandbox -Xswiftc -Xfrontend -Xswiftc -disable-sandbox
 
 # 编译 DemoApp（iOS Simulator；generic 目标不启动模拟器）
 xcodebuild -project Apps/DemoApp/DemoApp.xcodeproj \
@@ -72,6 +76,10 @@ xcodebuild -project Apps/DemoApp/DemoApp.xcodeproj \
 ```
 
 > `OTHER_SWIFT_FLAGS` 只影响本地命令行构建；`DemoApp` 工程自身的 target 已写入 `-Xfrontend -disable-sandbox`，但 SPM 包 target 不继承 App target 的 `OTHER_SWIFT_FLAGS`，所以 `xcodebuild` 需要从命令行再传一次。普通 Mac 的 Xcode 通常不需要该参数。
+
+### CI
+
+`.github/workflows/ci.yml` 在 GitHub Actions `macos-latest` runner（默认 Xcode，需支持 iOS/macOS 26 与 Swift 6.2+）上自动执行上述 `swift test` 与 `xcodebuild`（push 和 pull request 触发），`DemoApp.xcodeproj` 已入库无需重新生成工程。
 
 重新生成 Xcode 工程（本机已装 `xcodeproj` gem）：
 
@@ -94,7 +102,7 @@ ruby Apps/DemoApp/generate_project.rb
 
 - **游客本地 CRUD**：`条目` Tab 新增/编辑/删除，数据写入 SwiftData，同时生成待同步队列；不登录也可用。
 - **Apple 登录 + Guest 迁移**：`账户` Tab → 通过 Apple 登录 → 幂等获取/创建个人租户 → 把游客记录和队列迁移到个人租户 → 自动 push 再 pull；之后本地写入会经 650ms 防抖自动同步，也可手动“立即同步”。
-- **同步与冲突**：示例资源 `sample_item` 对应后端同步处理器；Demo 把 `sample_item` 的冲突策略注册为 `.manual`，冲突会落到 `SyncConflictRecord`（供 UI 展示，当前 Demo 仅记录，未做冲突解决页）。
+- **同步与冲突**：示例资源 `sample_item` 对应后端同步处理器；Demo 把 `sample_item` 的冲突策略注册为 `.manual`。冲突会在“条目”页顶部的“需要处理”分区展示本地与远端内容摘要，支持“保留本地”（以远端版本为基线重新入队推送）与“采用远端”；本地业务行已不存在的孤儿冲突还可单独“忽略”。服务端明确拒绝（`status: failed`）的变更会被标记为死信（`deadLettered`）并在同一分区提供“重试被拒项”按钮；离线/超时等传输失败只按指数退避自动重试（上限 300s），不会进入死信。
 - **订阅**：`账户` Tab → 查看套餐 / 恢复购买。需要 App Store Connect 已配置产品且后端 `/billing/products` 返回映射；模拟器无 StoreKit 配置时产品列表为空属于正常现象。购买会把 StoreKit 2 的 `jwsRepresentation` 提交到 `/tenants/:id/billing/apple/sync`，恢复调用 `/restore`（仅 owner）。
 - **文件上传**：`工具` Tab → 选择照片保存到本地 → “上传到云端”走 upload intent → 单次 PUT → complete；失败保留本地文件并显示错误，重试重新创建 intent。**不支持断点续传/分片**；单文件上限 50 MiB，类型限 JPEG/PNG/WebP/HEIC。
 - **OCR + AI 提取**：`工具` Tab → 选择照片 → 本地 Vision OCR → `AIExtractionClient` → `JSONSchema` 校验 → 预览编辑 → 保存为本地条目。Demo 当前注入的是本地演示 extractor（`DemoLocalExtractionClient`），不调用真实 AI；接入真实业务时替换为 `HTTPAIExtractionClient`，指向自己后端的业务提取端点，由服务端负责提示词、Schema 和配额。
@@ -129,7 +137,7 @@ Demo 直接对齐 `nest-svelte-starter` 现有通用接口：
 
 | 项目 | 脚手架已提供 | 业务 App 必须补齐 |
 | --- | --- | --- |
-| 隐私政策 / 用户协议 / 支持链接 | `StarterConfiguration.legalLinks`（`privacyPolicyURL` / `termsOfUseURL` / `supportURL`）；Demo 从 `Info.plist` 的 `PRIVACY_POLICY_URL` / `TERMS_OF_USE_URL` / `SUPPORT_URL` 读取；链接必须为 HTTPS 且带 host，否则视为未配置并禁用购买 | 正式的 HTTPS 页面与文本；App Store Connect 的隐私政策 URL 与 App 内链接一致 |
+| 隐私政策 / 用户协议 / 支持链接 | `StarterConfiguration.legalLinks`（`privacyPolicyURL` / `termsOfUseURL` / `supportURL`）；Demo 从 `Info.plist` 的 `PRIVACY_POLICY_URL` / `TERMS_OF_USE_URL` / `SUPPORT_URL` 读取；`isUsableLink` 要求链接为 HTTPS、带 host，且 host 不能是 `example.com` / `example.org` / `example.net` 或其子域，否则视为未配置并在付费墙禁用购买 | 正式的 HTTPS 页面与文本；App Store Connect 的隐私政策 URL 与 App 内链接一致 |
 | 付费墙披露 | `PaywallView` 展示商品名称、订阅周期、价格、自动续费/取消说明、恢复购买与条款/隐私链接；未同时配置隐私政策与用户协议链接时禁用购买并提示 | 按实际产品确认自动续费文案；自定义 EULA 或使用 Apple 标准 EULA |
 | 账户页法律入口 | `StarterLegalLinksView` 展示条款、隐私、支持链接 | 正式 App 必须配置正式链接；Demo 中橙色“未配置”提示仅用于开发期占位 |
 | 账号注销 | `AuthManager.deleteAccount(authorizationCode:)`；Demo 注销前重新走 SIWA 获取新的 `authorizationCode` | 后端配置 `APPLE_TEAM_ID` / `APPLE_KEY_ID` / `APPLE_PRIVATE_KEY` 才能撤销 Apple token；提示用户有效订阅需在 App Store 取消 |
@@ -138,14 +146,15 @@ Demo 直接对齐 `nest-svelte-starter` 现有通用接口：
 | 中国大陆合规 | 无 | ICP 备案、用户协议/隐私政策、敏感个人信息单独同意等按法务意见落地 |
 | 第三方 SDK | 无 | 若接入 SDK，确认其提供 `PrivacyInfo.xcprivacy` 并纳入 Xcode 隐私报告 |
 
-> Demo 的 `PRIVACY_POLICY_URL` 与 `SUPPORT_URL` 是 `example.com` 占位地址，`TERMS_OF_USE_URL` 默认指向 Apple 标准 EULA。这些仅用于演示骨架，**正式 App 必须替换为当前 App 自己的页面**。隐私清单当前只声明了脚手架代码中已确认的 `UserDefaults`（`CA92.1`）；随业务代码新增 API 或采集数据时需要同步更新。
+> Demo 的 `PRIVACY_POLICY_URL` 与 `SUPPORT_URL` 是 `example.com` 占位地址，`TERMS_OF_USE_URL` 默认指向 Apple 标准 EULA。由于占位域名会被 `isUsableLink` 判为未配置，**Demo 开箱默认状态下付费墙购买按钮是禁用并提示未配置的**，把 `PRIVACY_POLICY_URL` 替换为正式的 HTTPS 页面后恢复可购买。这些仅用于演示骨架，**正式 App 必须替换为当前 App 自己的页面**。隐私清单当前只声明了脚手架代码中已确认的 `UserDefaults`（`CA92.1`）；随业务代码新增 API 或采集数据时需要同步更新。
 
 ## 当前限制
 
 - Demo 的 AI 提取使用本地演示 extractor；真实端点需在业务 App 按 `HTTPAIExtractionClient` 模板接入。
 - StoreKit 购买与 Apple 登录无法在自动化单测中真实验证，需在配置好 Team / App Store Connect / StoreKit Configuration 后手工验证。
 - 文件上传只支持单次 PUT，无断点续传、无分片、无后台上传队列；后台 URLSession 语义由服务层封装，但当前 Demo 只在前台触发。
-- 冲突策略为 `.manual` 时只记录 `SyncConflictRecord`，Demo 未提供冲突解决 UI。
+- `.manual` 冲突的基础解决 UI 目前在 DemoApp 的 `ItemsTabView` 内（非 `StarterUI` 通用组件），业务 App 可按自身交互定制或抽公共组件复用。
+- 默认拉取范围取已注册的 `registeredResources()` 拼接为 `resources` 查询参数（后端契约上限 1000 字符），若未来单 App 注册大量同步资源需关注拼接长度；新模型若在首次同步后才懒注册 `Repository`，对应资源游标 scope 变化会触发一次全量重拉。
 - 租户侧 `/usage` 不返回完整 `PlanLimits`（如 storesMax/membersMax），客户端以 usage + FeatureCatalog 为主。
-- `Apps/DemoApp/Info.plist` 为本地 HTTP 联调仅打开 `NSAllowsLocalNetworking`；生产 App 必须改为 HTTPS 并移除该例外。
+- `Apps/DemoApp/DemoApp/Info.plist` 为本地 HTTP 联调仅打开 `NSAllowsLocalNetworking`；生产 App 必须改为 HTTPS 并移除该例外。
 - Demo 的法律链接为占位 URL，隐私清单仅为骨架；正式 App 必须替换链接与法律文本、补全隐私清单与 App Store 隐私问卷，并自行完成 ICP 备案等合规事项。

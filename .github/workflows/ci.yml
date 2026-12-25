@@ -1,0 +1,32 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test-and-build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Show toolchain versions
+        run: |
+          xcodebuild -version
+          swift --version
+
+      - name: Swift package unit tests
+        run: swift test --disable-sandbox -Xswiftc -Xfrontend -Xswiftc -disable-sandbox
+
+      - name: Build DemoApp for iOS Simulator
+        run: |
+          xcodebuild -project Apps/DemoApp/DemoApp.xcodeproj \
+            -scheme DemoApp -configuration Debug \
+            -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath /tmp/ios-starter-derived-data \
+            CODE_SIGNING_ALLOWED=NO \
+            OTHER_SWIFT_FLAGS='$(inherited) -Xfrontend -disable-sandbox' \
+            build
