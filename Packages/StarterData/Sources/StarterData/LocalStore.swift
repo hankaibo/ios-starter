@@ -12,6 +12,7 @@ public enum LocalStoreError: Error, LocalizedError, Sendable {
     case unregisteredResource(String)
     case conflictNotFound(UUID)
     case conflictTargetMissing(UUID)
+    case conflictTargetExists(UUID)
 
     public var errorDescription: String? {
         switch self {
@@ -23,6 +24,8 @@ public enum LocalStoreError: Error, LocalizedError, Sendable {
             return "Open conflict \(id.uuidString) was not found for this workspace."
         case .conflictTargetMissing(let recordId):
             return "Conflict target \(recordId.uuidString) no longer exists locally."
+        case .conflictTargetExists(let recordId):
+            return "Conflict target \(recordId.uuidString) still exists; resolve it with keepLocal or acceptRemote."
         }
     }
 }
@@ -45,7 +48,7 @@ public final class LocalStore {
         inMemory: Bool = false,
         migrationPlan: (any SchemaMigrationPlan.Type)? = nil
     ) throws -> ModelContainer {
-        let schema = Schema(StarterDataSchemaV2.models + additionalModels)
+        let schema = Schema(StarterDataSchemaV1.models + additionalModels)
         let configuration = ModelConfiguration(
             "StarterData",
             schema: schema,
@@ -351,16 +354,22 @@ public final class LocalStore {
         try context.fetch(FetchDescriptor<SyncConflictRecord>())
             .filter { $0.tenantId == tenantId && $0.resolvedAt == nil }
             .sorted { $0.createdAt > $1.createdAt }
-            .map {
-                SyncConflictSnapshot(
-                    id: $0.id,
-                    resource: $0.resource,
-                    recordId: $0.recordId,
-                    tenantId: $0.tenantId,
-                    localPayload: $0.localPayload,
-                    remotePayload: $0.remotePayload,
-                    remoteVersion: $0.remoteVersion,
-                    createdAt: $0.createdAt
+            .map { record in
+                var isOrphan = false
+                if let handler = registry.handler(for: record.resource) {
+                    let exists = (try? handler.exists(self, record.recordId, record.tenantId)) ?? false
+                    isOrphan = !exists
+                }
+                return SyncConflictSnapshot(
+                    id: record.id,
+                    resource: record.resource,
+                    recordId: record.recordId,
+                    tenantId: record.tenantId,
+                    localPayload: record.localPayload,
+                    remotePayload: record.remotePayload,
+                    remoteVersion: record.remoteVersion,
+                    createdAt: record.createdAt,
+                    isOrphan: isOrphan
                 )
             }
     }
@@ -441,14 +450,21 @@ public final class LocalStore {
         try save()
     }
 
-    /// Drops an open conflict record without applying either side (for orphaned conflicts
-    /// whose local row was removed outside `Repository`).
+    /// Drops an open conflict record without applying either side. Only allowed for orphaned
+    /// conflicts whose local row no longer exists; live conflicts must be resolved with
+    /// `keepLocal` or `acceptRemote` so the local model never stays parked in `.conflict`.
     public func dismissConflict(conflictId: UUID, tenantId: UUID) throws {
         let records = try context.fetch(FetchDescriptor<SyncConflictRecord>())
         guard let record = records.first(where: {
             $0.id == conflictId && $0.tenantId == tenantId && $0.resolvedAt == nil
         }) else {
             throw LocalStoreError.conflictNotFound(conflictId)
+        }
+        guard let handler = registry.handler(for: record.resource) else {
+            throw LocalStoreError.unregisteredResource(record.resource)
+        }
+        guard try !handler.exists(self, record.recordId, tenantId) else {
+            throw LocalStoreError.conflictTargetExists(record.recordId)
         }
         removePendingOperations(recordId: record.recordId, tenantId: tenantId)
         record.resolvedAt = Date()

@@ -148,18 +148,11 @@ public final class SyncConflictRecord {
     }
 }
 
-/// Legacy schema identifier kept for migration-plan compatibility.
+/// Current starter schema. Additive optional/defaulted properties are migrated by SwiftData's
+/// automatic lightweight migration; do not declare a second VersionedSchema that reuses these
+/// same model classes, because Core Data would see duplicate version checksums and crash.
 public enum StarterDataSchemaV1: VersionedSchema {
     public static let versionIdentifier = Schema.Version(1, 0, 0)
-
-    public static var models: [any PersistentModel.Type] {
-        StarterDataSchemaV2.models
-    }
-}
-
-/// Current schema; v2 adds `PendingOperation.deadLettered`.
-public enum StarterDataSchemaV2: VersionedSchema {
-    public static let versionIdentifier = Schema.Version(2, 0, 0)
 
     public static var models: [any PersistentModel.Type] {
         [
@@ -171,15 +164,15 @@ public enum StarterDataSchemaV2: VersionedSchema {
     }
 }
 
-/// Migration plan template; apps append business schema versions and stages.
+/// Migration plan template. Keep it single-version until a breaking schema change; when that
+/// happens, snapshot the old models as separate nested `@Model` types so V1 and V2 have
+/// distinct entity checksums, then append the new schema version and stage here.
 public enum StarterMigrationPlan: SchemaMigrationPlan {
     public static var schemas: [any VersionedSchema.Type] {
-        [StarterDataSchemaV1.self, StarterDataSchemaV2.self]
+        [StarterDataSchemaV1.self]
     }
 
     public static var stages: [MigrationStage] {
-        [
-            .lightweight(fromVersion: StarterDataSchemaV1.self, toVersion: StarterDataSchemaV2.self),
-        ]
+        []
     }
 }

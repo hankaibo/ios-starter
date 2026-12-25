@@ -10,6 +10,7 @@ final class SyncModelRegistry {
         let applyApplied: @MainActor (LocalStore, AppliedMutation, UUID) throws -> Void
         let applyConflict: @MainActor (LocalStore, MutationConflict, PendingOperation, UUID, ConflictPolicy) throws -> Void
         let resolve: @MainActor (LocalStore, SyncConflictRecord, ConflictResolution, UUID) throws -> Bool
+        let exists: @MainActor (LocalStore, UUID, UUID?) throws -> Bool
         let reassignGuest: @MainActor (ModelContext, UUID) throws -> Void
         let deleteAll: @MainActor (ModelContext) throws -> Void
     }
@@ -43,6 +44,9 @@ final class SyncModelRegistry {
                     tenantId: tenantId
                 )
             },
+            exists: { store, recordId, tenantId in
+                try Self.find(Model.self, recordId: recordId, tenantId: tenantId, context: store.context) != nil
+            },
             reassignGuest: { context, tenantId in
                 try Self.reassignGuest(Model.self, context: context, tenantId: tenantId)
             },
@@ -72,7 +76,7 @@ final class SyncModelRegistry {
     private static func find<Model: SyncableModel>(
         _ type: Model.Type,
         recordId: UUID,
-        tenantId: UUID,
+        tenantId: UUID?,
         context: ModelContext
     ) throws -> Model? {
         let all = try context.fetch(FetchDescriptor<Model>())

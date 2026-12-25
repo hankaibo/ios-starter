@@ -382,6 +382,13 @@ final class StarterDataTests: XCTestCase {
         let firstConflict = try XCTUnwrap(try store.conflicts(tenantId: tenantId).first)
         XCTAssertEqual(firstConflict.remoteVersion, 3)
         XCTAssertEqual(firstConflict.remotePayload?["title"]?.stringValue, "remote v3")
+        XCTAssertFalse(firstConflict.isOrphan)
+        XCTAssertThrowsError(try store.dismissConflict(conflictId: firstConflict.id, tenantId: tenantId)) { error in
+            guard case LocalStoreError.conflictTargetExists = error else {
+                return XCTFail("Unexpected error: \(error)")
+            }
+        }
+        XCTAssertEqual(try store.conflicts(tenantId: tenantId).map(\.id), [firstConflict.id])
 
         // A second remote update must not clobber the parked local row; it only refreshes the snapshot.
         _ = try store.applyRemoteChanges([remote(version: 4, title: "remote v4")], tenantId: tenantId, policies: [TestItem.syncResource: .manual])
@@ -549,6 +556,7 @@ final class StarterDataTests: XCTestCase {
         )
         try store.save()
         let conflict = try XCTUnwrap(try store.conflicts(tenantId: tenantId).first)
+        XCTAssertTrue(conflict.isOrphan)
 
         XCTAssertThrowsError(
             try store.resolveConflict(conflictId: conflict.id, tenantId: tenantId, resolution: .keepLocal)

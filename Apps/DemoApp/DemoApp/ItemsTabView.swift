@@ -80,9 +80,11 @@ struct ItemsTabView: View {
                                     Button("采用远端") {
                                         Task { await model.resolveSyncConflict(conflict, resolution: .acceptRemote) }
                                     }
-                                    Spacer()
-                                    Button("忽略", role: .destructive) {
-                                        Task { await model.dismissSyncConflict(conflict) }
+                                    if conflict.isOrphan {
+                                        Spacer()
+                                        Button("忽略", role: .destructive) {
+                                            Task { await model.dismissSyncConflict(conflict) }
+                                        }
                                     }
                                 }
                                 .buttonStyle(.bordered)
@@ -93,7 +95,7 @@ struct ItemsTabView: View {
                     } header: {
                         Text("需要处理")
                     } footer: {
-                        Text("“保留本地”会以远端版本号为基线重新提交本地内容；“采用远端”会丢弃本地未同步修改；“忽略”仅清除冲突记录。离线退避中的变更会自动重试，不在此处提示。")
+                        Text("“保留本地”会以远端版本号为基线重新提交本地内容；“采用远端”会丢弃本地未同步修改；“忽略”仅用于本地记录已不存在的孤儿冲突。离线退避中的变更会自动重试，不在此处提示。")
                     }
                 }
 

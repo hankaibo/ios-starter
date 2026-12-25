@@ -163,4 +163,28 @@ public struct SyncConflictSnapshot: Sendable, Identifiable {
     public let remotePayload: JSONValue?
     public let remoteVersion: Int
     public let createdAt: Date
+    /// True when the local business row no longer exists (safe to dismiss).
+    public let isOrphan: Bool
+
+    public init(
+        id: UUID,
+        resource: String,
+        recordId: UUID,
+        tenantId: UUID?,
+        localPayload: JSONValue?,
+        remotePayload: JSONValue?,
+        remoteVersion: Int,
+        createdAt: Date,
+        isOrphan: Bool = false
+    ) {
+        self.id = id
+        self.resource = resource
+        self.recordId = recordId
+        self.tenantId = tenantId
+        self.localPayload = localPayload
+        self.remotePayload = remotePayload
+        self.remoteVersion = remoteVersion
+        self.createdAt = createdAt
+        self.isOrphan = isOrphan
+    }
 }
