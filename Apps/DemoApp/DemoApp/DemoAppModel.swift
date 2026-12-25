@@ -30,10 +30,13 @@ final class DemoAppModel {
     let aiSession: AIExtractionSession
 
     private var syncDebounceTask: Task<Void, Never>?
+    private var pendingResyncRequested = false
 
     var items: [DemoItem] = []
     var localFiles: [LocalFileRecord] = []
     var pendingCount = 0
+    var retryableOperationCount = 0
+    var conflicts: [SyncConflictSnapshot] = []
     var syncSummary: SyncRunSummary?
     var isSyncing = false
     var isUploading = false
@@ -180,7 +183,10 @@ final class DemoAppModel {
         do {
             items = try repository.fetchAll()
             localFiles = try fileUpload.records(tenantId: workspace.currentTenantId)
-            pendingCount = try localStore.pendingOperations(tenantId: workspace.currentTenantId).count
+            let pending = try localStore.pendingOperations(tenantId: workspace.currentTenantId)
+            pendingCount = pending.count
+            retryableOperationCount = pending.filter { $0.attempts > 0 }.count
+            conflicts = try localStore.conflicts(tenantId: workspace.currentTenantId)
         } catch {
             statusMessage = "读取本地数据失败：\(error.localizedDescription)"
         }
@@ -382,24 +388,60 @@ final class DemoAppModel {
     }
 
     func syncNow() async {
-        guard let tenantId = workspace.currentTenantId, auth.isAuthenticated else {
+        guard workspace.currentTenantId != nil, auth.isAuthenticated else {
             statusMessage = "当前为游客模式，登录后才会同步。"
             return
         }
-        guard !isSyncing else { return }
+        if isSyncing {
+            // Never drop a trigger that lands mid-sync: remember it and run one more pass.
+            pendingResyncRequested = true
+            return
+        }
         isSyncing = true
         lastSyncError = nil
         defer { isSyncing = false }
 
+        repeat {
+            pendingResyncRequested = false
+            guard let tenantId = workspace.currentTenantId, auth.isAuthenticated else { break }
+            do {
+                let summary = try await syncEngine.sync(tenantId: tenantId)
+                syncSummary = summary
+                reloadLocal()
+                try? await entitlements.refresh(tenantId: tenantId)
+                try? await billing.refreshSubscription(tenantId: tenantId)
+            } catch {
+                lastSyncError = error.localizedDescription
+                reloadLocal()
+            }
+        } while pendingResyncRequested && workspace.currentTenantId != nil && auth.isAuthenticated
+    }
+
+    func resolveSyncConflict(_ conflict: SyncConflictSnapshot, resolution: ConflictResolution) async {
+        guard let tenantId = workspace.currentTenantId else { return }
         do {
-            let summary = try await syncEngine.sync(tenantId: tenantId)
-            syncSummary = summary
+            try localStore.resolveConflict(
+                conflictId: conflict.id,
+                tenantId: tenantId,
+                resolution: resolution
+            )
             reloadLocal()
-            try? await entitlements.refresh(tenantId: tenantId)
-            try? await billing.refreshSubscription(tenantId: tenantId)
+            if resolution == .keepLocal {
+                await syncNow()
+            }
         } catch {
-            lastSyncError = error.localizedDescription
+            statusMessage = "解决冲突失败：\(error.localizedDescription)"
+        }
+    }
+
+    func retryFailedSync() async {
+        guard let tenantId = workspace.currentTenantId else { return }
+        do {
+            try localStore.retryFailedOperations(tenantId: tenantId)
             reloadLocal()
+            await syncNow()
+        } catch {
+            statusMessage = "重试失败项失败：\(error.localizedDescription)"
         }
     }
 

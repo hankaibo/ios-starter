@@ -468,6 +468,64 @@ final class StarterDataTests: XCTestCase {
         XCTAssertEqual(try store.pendingOperations(tenantId: tenantB).count, 1)
     }
 
+    func testTransportFailuresNeverDeadLetterAndRetryResetsAttempts() throws {
+        let store = try makeStore()
+        let tenantId = UUID()
+        let repo = Repository<TestItem>(store: store, tenantId: tenantId)
+        let item = TestItem()
+        item.title = "offline edit"
+        try repo.insert(item)
+        let key = try XCTUnwrap(try store.pendingOperations(tenantId: tenantId).first?.idempotencyKey)
+
+        for _ in 0..<8 {
+            try store.markMutationFailed(idempotencyKey: key, error: "offline", deadLetterAttempts: nil)
+        }
+        let afterTransport = try XCTUnwrap(try store.pendingOperations(tenantId: tenantId).first)
+        XCTAssertEqual(afterTransport.attempts, LocalStore.maxTransportRetryAttempts)
+        XCTAssertLessThan(afterTransport.attempts, 5)
+
+        try store.markMutationFailed(
+            idempotencyKey: key,
+            error: "[constraint_violation] rejected",
+            deadLetterAttempts: 5
+        )
+        let afterRejection = try XCTUnwrap(try store.pendingOperations(tenantId: tenantId).first)
+        XCTAssertEqual(afterRejection.attempts, 5)
+
+        try store.retryFailedOperations(tenantId: tenantId)
+        let retried = try XCTUnwrap(try store.pendingOperations(tenantId: tenantId).first)
+        XCTAssertEqual(retried.attempts, 0)
+        XCTAssertNil(retried.lastError)
+        XCTAssertNotNil(retried.lastAttemptAt, "Sent idempotency keys must stay frozen after retry")
+    }
+
+    func testResolveConflictWithMissingTargetFailsWithoutMarkingResolved() throws {
+        let store = try makeStore()
+        let tenantId = UUID()
+        _ = Repository<TestItem>(store: store, tenantId: tenantId)
+        let recordId = UUID()
+        store.recordConflict(
+            resource: TestItem.syncResource,
+            recordId: recordId,
+            tenantId: tenantId,
+            localPayload: .object(["title": .string("local")]),
+            remotePayload: .object(["title": .string("remote")]),
+            remoteVersion: 3
+        )
+        try store.save()
+        let conflict = try XCTUnwrap(try store.conflicts(tenantId: tenantId).first)
+
+        XCTAssertThrowsError(
+            try store.resolveConflict(conflictId: conflict.id, tenantId: tenantId, resolution: .keepLocal)
+        ) { error in
+            guard case LocalStoreError.conflictTargetMissing(let missingId) = error else {
+                return XCTFail("Unexpected error: \(error)")
+            }
+            XCTAssertEqual(missingId, recordId)
+        }
+        XCTAssertEqual(try store.conflicts(tenantId: tenantId).map(\.id), [conflict.id])
+    }
+
     func testCursorIsScopedAndDefaultsToZero() throws {
         let store = try makeStore()
         XCTAssertEqual(try store.cursor(scope: "tenant-a"), "0")

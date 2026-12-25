@@ -46,6 +46,47 @@ struct ItemsTabView: View {
                     Text("同步")
                 }
 
+                if !model.conflicts.isEmpty || model.retryableOperationCount > 0 {
+                    Section {
+                        if model.retryableOperationCount > 0 {
+                            HStack {
+                                Text("\(model.retryableOperationCount) 条变更待重试或已被服务端拒绝")
+                                    .font(.footnote)
+                                Spacer()
+                                Button("重试失败项") {
+                                    Task { await model.retryFailedSync() }
+                                }
+                                .disabled(model.isSyncing)
+                            }
+                        }
+                        ForEach(model.conflicts) { conflict in
+                            VStack(alignment: .leading, spacing: 8) {
+                                Text("\(conflict.resource) · 远端版本 v\(conflict.remoteVersion)")
+                                    .font(.headline)
+                                Text("本地与远端都有修改，请选择保留哪一侧。")
+                                    .font(.footnote)
+                                    .foregroundStyle(.secondary)
+                                HStack {
+                                    Button("保留本地") {
+                                        Task { await model.resolveSyncConflict(conflict, resolution: .keepLocal) }
+                                    }
+                                    Spacer()
+                                    Button("采用远端") {
+                                        Task { await model.resolveSyncConflict(conflict, resolution: .acceptRemote) }
+                                    }
+                                }
+                                .buttonStyle(.bordered)
+                                .disabled(model.isSyncing)
+                            }
+                            .padding(.vertical, 4)
+                        }
+                    } header: {
+                        Text("需要处理")
+                    } footer: {
+                        Text("“保留本地”会以远端版本号为基线重新提交本地内容；“采用远端”会丢弃本地未同步修改。")
+                    }
+                }
+
                 Section {
                     if model.items.isEmpty {
                         ContentUnavailableView(

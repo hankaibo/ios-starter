@@ -9,7 +9,7 @@ final class SyncModelRegistry {
         let applyRemote: @MainActor (LocalStore, RemoteSyncChange, UUID, ConflictPolicy) throws -> Void
         let applyApplied: @MainActor (LocalStore, AppliedMutation, UUID) throws -> Void
         let applyConflict: @MainActor (LocalStore, MutationConflict, PendingOperation, UUID, ConflictPolicy) throws -> Void
-        let resolve: @MainActor (LocalStore, SyncConflictRecord, ConflictResolution, UUID) throws -> Void
+        let resolve: @MainActor (LocalStore, SyncConflictRecord, ConflictResolution, UUID) throws -> Bool
         let reassignGuest: @MainActor (ModelContext, UUID) throws -> Void
         let deleteAll: @MainActor (ModelContext) throws -> Void
     }
@@ -336,12 +336,12 @@ final class SyncModelRegistry {
         conflict: SyncConflictRecord,
         resolution: ConflictResolution,
         tenantId: UUID
-    ) throws {
+    ) throws -> Bool {
         let model = try find(Model.self, recordId: conflict.recordId, tenantId: tenantId, context: store.context)
 
         switch resolution {
         case .keepLocal:
-            guard let model else { return }
+            guard let model else { return false }
             store.removePendingOperations(recordId: conflict.recordId, tenantId: tenantId)
             model.serverVersion = conflict.remoteVersion
             if model.deletedAt != nil {
@@ -365,7 +365,7 @@ final class SyncModelRegistry {
             }
 
         case .acceptRemote:
-            guard let model else { return }
+            guard let model else { return false }
             store.removePendingOperations(recordId: conflict.recordId, tenantId: tenantId)
             switch conflict.remoteOperation {
             case .delete:
@@ -381,6 +381,7 @@ final class SyncModelRegistry {
                 model.lastSyncedAt = Date()
             }
         }
+        return true
     }
 
     private static func reassignGuest<Model: SyncableModel>(

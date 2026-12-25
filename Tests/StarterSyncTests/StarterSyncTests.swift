@@ -321,9 +321,11 @@ final class StarterSyncTests: XCTestCase {
 
         XCTAssertFalse(firstSummary.skipped)
         XCTAssertFalse(secondSummary.skipped)
-        // The queued caller coalesces into the in-flight pass instead of running another round.
+        // The request queued mid-pass is covered by a trailing pass, not by the stale result
+        // of the pass that was already in flight when it arrived.
         XCTAssertEqual(firstSummary.applied, 1)
-        XCTAssertEqual(secondSummary.applied, 1)
+        XCTAssertEqual(secondSummary.applied, 0)
+        XCTAssertEqual(secondSummary.pushed, 0)
     }
 
     func testBackoffSkipsRecentlyFailedOperation() async throws {
@@ -468,9 +470,11 @@ private final class FakeSyncStorage: SyncLocalStoring, @unchecked Sendable {
         failed.append((idempotencyKey, error))
         pending = pending.map { item in
             guard item.idempotencyKey == idempotencyKey else { return item }
-            var attempts = item.attempts + 1
+            var attempts = item.attempts
             if let deadLetterAttempts {
-                attempts = max(attempts, deadLetterAttempts)
+                attempts = max(attempts + 1, deadLetterAttempts)
+            } else if attempts < LocalStore.maxTransportRetryAttempts {
+                attempts += 1
             }
             return PendingOperationSnapshot(
                 idempotencyKey: item.idempotencyKey,

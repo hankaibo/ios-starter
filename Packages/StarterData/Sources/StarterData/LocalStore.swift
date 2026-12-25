@@ -11,6 +11,7 @@ public enum LocalStoreError: Error, LocalizedError, Sendable {
     case tenantMismatch(recordId: UUID)
     case unregisteredResource(String)
     case conflictNotFound(UUID)
+    case conflictTargetMissing(UUID)
 
     public var errorDescription: String? {
         switch self {
@@ -20,12 +21,18 @@ public enum LocalStoreError: Error, LocalizedError, Sendable {
             return "Sync resource \"\(resource)\" is not registered. Register its SyncableModel before syncing."
         case .conflictNotFound(let id):
             return "Open conflict \(id.uuidString) was not found for this workspace."
+        case .conflictTargetMissing(let recordId):
+            return "Conflict target \(recordId.uuidString) no longer exists locally."
         }
     }
 }
 
 @MainActor
 public final class LocalStore {
+    /// Transport failures (offline, timeout, 5xx) only drive exponential backoff and stop
+    /// below `SyncEngine.maxPushAttempts`, so flaky networks can never dead-letter a change.
+    public static let maxTransportRetryAttempts = 4
+
     public let container: ModelContainer
     public let context: ModelContext
     private let registry = SyncModelRegistry()
@@ -285,9 +292,10 @@ public final class LocalStore {
         guard let operation = operations.first(where: { $0.idempotencyKey == idempotencyKey }) else {
             return
         }
-        operation.attempts += 1
         if let deadLetterAttempts {
-            operation.attempts = max(operation.attempts, deadLetterAttempts)
+            operation.attempts = max(operation.attempts + 1, deadLetterAttempts)
+        } else if operation.attempts < Self.maxTransportRetryAttempts {
+            operation.attempts += 1
         }
         operation.lastAttemptAt = Date()
         operation.lastError = String(error.prefix(500))
@@ -414,18 +422,20 @@ public final class LocalStore {
         guard let handler = registry.handler(for: record.resource) else {
             throw LocalStoreError.unregisteredResource(record.resource)
         }
-        try handler.resolve(self, record, resolution, tenantId)
+        guard try handler.resolve(self, record, resolution, tenantId) else {
+            throw LocalStoreError.conflictTargetMissing(record.recordId)
+        }
         record.resolvedAt = Date()
         try save()
     }
 
-    /// Clears retry state so failed operations can be pushed again (manual "retry failed").
+    /// Clears retry/dead-letter state so failed operations can be pushed again (manual
+    /// "retry failed"). `lastAttemptAt` is intentionally kept so already-sent operations
+    /// never coalesce a new edit into their frozen idempotency key.
     public func retryFailedOperations(tenantId: UUID) throws {
         let operations = try context.fetch(FetchDescriptor<PendingOperation>())
         for operation in operations where operation.tenantId == tenantId && operation.attempts > 0 {
             operation.attempts = 0
-            // Keep lastAttemptAt: once an operation has been sent its idempotency key must
-            // stay immutable, so enqueue() must never coalesce a new edit into it.
             operation.lastError = nil
         }
         try save()

@@ -61,6 +61,7 @@ public actor SyncEngine {
 
     private struct QueuedRequest {
         let id: UUID
+        let seq: Int
         let tenantId: UUID
         let resources: [String]?
         let force: Bool
@@ -81,6 +82,7 @@ public actor SyncEngine {
     private let maxPullPages: Int
     private var running = false
     private var queue: [QueuedRequest] = []
+    private var queueSequence = 0
 
     public init(
         api: SyncAPI,
@@ -117,8 +119,12 @@ public actor SyncEngine {
 
         var ownResult: Result<SyncRunSummary, Error>?
         var job = Job(tenantId: tenantId, resources: resources, force: force, continuation: nil)
+        var isOwnJob = true
 
         while true {
+            // Requests queued before this pass starts are covered by it; requests that arrive
+            // while the pass is running get their own trailing pass instead of the stale result.
+            let watermark = queueSequence
             let result: Result<SyncRunSummary, Error>
             do {
                 result = .success(try await runPass(tenantId: job.tenantId, resources: job.resources, force: job.force))
@@ -126,19 +132,23 @@ public actor SyncEngine {
                 result = .failure(error)
             }
 
-            if let continuation = job.continuation {
-                Self.deliver(continuation, result)
-            } else {
+            if isOwnJob {
                 ownResult = result
+                isOwnJob = false
+            } else if let continuation = job.continuation {
+                Self.deliver(continuation, result)
             }
 
-            let matching = queue.filter {
-                $0.tenantId == job.tenantId && $0.resources == job.resources && $0.force == job.force
+            let covered = queue.filter {
+                $0.seq <= watermark
+                    && $0.tenantId == job.tenantId
+                    && $0.resources == job.resources
+                    && $0.force == job.force
             }
-            if !matching.isEmpty {
-                let ids = Set(matching.map(\.id))
+            if !covered.isEmpty {
+                let ids = Set(covered.map(\.id))
                 queue.removeAll { ids.contains($0.id) }
-                for request in matching {
+                for request in covered {
                     Self.deliver(request.continuation, result)
                 }
             }
@@ -180,9 +190,11 @@ public actor SyncEngine {
                 if Task.isCancelled {
                     continuation.resume(throwing: CancellationError())
                 } else {
+                    queueSequence += 1
                     queue.append(
                         QueuedRequest(
                             id: id,
+                            seq: queueSequence,
                             tenantId: tenantId,
                             resources: resources,
                             force: force,

@@ -52,7 +52,7 @@ public struct StarterSyncStatusView: View {
                 }
             }
             if let summary, !summary.skipped {
-                Text("推送 \(summary.pushed) · 应用 \(summary.applied) · 冲突 \(summary.conflicts) · 拉取 \(summary.pulled)")
+                Text(Self.details(for: summary))
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -63,6 +63,13 @@ public struct StarterSyncStatusView: View {
             }
         }
         .padding(.vertical, 4)
+    }
+
+    private static func details(for summary: SyncRunSummary) -> String {
+        var details = "推送 \(summary.pushed) · 应用 \(summary.applied) · 冲突 \(summary.conflicts) · 拉取 \(summary.pulled)"
+        if summary.deferred > 0 { details += " · 延后 \(summary.deferred)" }
+        if summary.failed > 0 { details += " · 失败 \(summary.failed)" }
+        return details
     }
 
     private var statusTitle: String {
