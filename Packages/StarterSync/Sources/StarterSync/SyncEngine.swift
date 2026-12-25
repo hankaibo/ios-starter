@@ -82,7 +82,15 @@ public actor SyncEngine {
         }
 
         var summary = SyncRunSummary()
-        let scope = "tenant-\(tenantId.uuidString.lowercased())"
+        // A filtered pull must not advance the cursor used by full pulls, otherwise
+        // changes for excluded resources would be skipped permanently.
+        let filterScope: String
+        if let resources, !resources.isEmpty {
+            filterScope = "#resources=" + resources.sorted().joined(separator: ",")
+        } else {
+            filterScope = ""
+        }
+        let scope = "tenant-\(tenantId.uuidString.lowercased())\(filterScope)"
 
         let pending = try await storage.pendingOperations(tenantId: tenantId)
         let batches = pending.chunked(into: Self.maxPushBatch)

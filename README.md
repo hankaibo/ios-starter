@@ -44,7 +44,7 @@
 ```
 Package.swift                  # 11 个 library + 5 个 test target，iOS 26 / macOS 26
 Packages/<Module>/...          # SPM 模块源码
-Tests/...                      # 36 个 XCTest 单测
+Tests/...                      # 37 个 XCTest 单测
 Apps/DemoApp/                  # 可运行示例 App（Xcode 工程 + 源码 + 工程生成脚本）
 ```
 
@@ -58,7 +58,7 @@ cd ~/project/ios-starter
 # 编译 SPM 包（macOS 目标）
 swift build -Xswiftc -Xfrontend -Xswiftc -disable-sandbox
 
-# 运行全部单元测试（36 个）
+# 运行全部单元测试（37 个）
 swift test -Xswiftc -Xfrontend -Xswiftc -disable-sandbox
 
 # 编译 DemoApp（iOS Simulator；generic 目标不启动模拟器）

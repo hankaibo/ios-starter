@@ -161,6 +161,26 @@ final class StarterSyncTests: XCTestCase {
         XCTAssertTrue(storage.cursors.isEmpty)
     }
 
+    func testFilteredPullUsesSeparateCursorScope() async throws {
+        let storage = FakeSyncStorage(pending: [])
+        defer { SyncMockURLProtocol.handler = nil }
+
+        SyncMockURLProtocol.handler = { request in
+            if (request.url?.path ?? "").hasSuffix("/sync/changes") {
+                return (200, Data(#"{"cursor":"5","hasMore":false,"changes":[]}"#.utf8))
+            }
+            return (200, Data(#"{"results":[]}"#.utf8))
+        }
+
+        let engine = makeEngine(storage: storage)
+        let tenant = tenantId
+        _ = try await engine.sync(tenantId: tenant, resources: ["sample_item"])
+
+        let base = "tenant-\(tenant.uuidString.lowercased())"
+        XCTAssertEqual(storage.cursors["\(base)#resources=sample_item"], "5")
+        XCTAssertNil(storage.cursors[base])
+    }
+
     func testMissingPushResultMarksOperationFailed() async throws {
         let recordId = UUID()
         let storage = FakeSyncStorage(pending: [pendingSnapshot(key: "key-missing", recordId: recordId)])
