@@ -44,7 +44,7 @@
 ```
 Package.swift                  # 11 个 library + 5 个 test target，iOS 26 / macOS 26
 Packages/<Module>/...          # SPM 模块源码
-Tests/...                      # 37 个 XCTest 单测
+Tests/...                      # 41 个 XCTest 单测
 Apps/DemoApp/                  # 可运行示例 App（Xcode 工程 + 源码 + 工程生成脚本）
 ```
 
@@ -58,7 +58,7 @@ cd ~/project/ios-starter
 # 编译 SPM 包（macOS 目标）
 swift build -Xswiftc -Xfrontend -Xswiftc -disable-sandbox
 
-# 运行全部单元测试（37 个）
+# 运行全部单元测试（41 个）
 swift test -Xswiftc -Xfrontend -Xswiftc -disable-sandbox
 
 # 编译 DemoApp（iOS Simulator；generic 目标不启动模拟器）
@@ -87,7 +87,7 @@ ruby Apps/DemoApp/generate_project.rb
    - 模拟器访问本机后端：`http://localhost:3000/api/v1`
    - 真机访问局域网 Mac：`http://<Mac-IP>:3000/api/v1`
    - 生产：`https://<your-api-domain>/api/v1`
-   - Demo 的 `Info.plist` 为本地联调打开了 `NSAllowsArbitraryLoads`，正式 App 请删除并改用 HTTPS。
+   - Demo 的 `Info.plist` 为本地联调仅打开了 `NSAllowsLocalNetworking`（不放开任意 HTTP 加载），正式 App 仍应使用 HTTPS。
 4. 先启动配套后端 `nest-svelte-starter`（默认端口 3000），并按后端 README 准备数据库与迁移。
 
 ### Demo 可验证的闭环
@@ -147,5 +147,5 @@ Demo 直接对齐 `nest-svelte-starter` 现有通用接口：
 - 文件上传只支持单次 PUT，无断点续传、无分片、无后台上传队列；后台 URLSession 语义由服务层封装，但当前 Demo 只在前台触发。
 - 冲突策略为 `.manual` 时只记录 `SyncConflictRecord`，Demo 未提供冲突解决 UI。
 - 租户侧 `/usage` 不返回完整 `PlanLimits`（如 storesMax/membersMax），客户端以 usage + FeatureCatalog 为主。
-- `Apps/DemoApp/Info.plist` 为本地 HTTP 联调打开了 ATS 例外；生产 App 必须改为 HTTPS 并移除。
+- `Apps/DemoApp/Info.plist` 为本地 HTTP 联调仅打开 `NSAllowsLocalNetworking`；生产 App 必须改为 HTTPS 并移除该例外。
 - Demo 的法律链接为占位 URL，隐私清单仅为骨架；正式 App 必须替换链接与法律文本、补全隐私清单与 App Store 隐私问卷，并自行完成 ICP 备案等合规事项。

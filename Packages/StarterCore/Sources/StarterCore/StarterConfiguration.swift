@@ -17,14 +17,27 @@ public struct StarterLegalLinks: Sendable, Equatable, Codable {
         self.supportURL = supportURL
     }
 
-    /// A legal link is usable only when it is a well-formed HTTPS URL with a host.
+    /// Placeholder hosts that must never count as shipping legal pages.
+    private static let placeholderHosts: Set<String> = [
+        "example.com",
+        "example.org",
+        "example.net",
+    ]
+
+    /// A legal link is usable only when it is a well-formed HTTPS URL with a host that is
+    /// not a reserved placeholder domain (e.g. `example.com` from the Demo Info.plist).
     public static func isUsableLink(_ url: URL?) -> Bool {
         guard let url,
               let scheme = url.scheme?.lowercased(),
               scheme == "https",
-              let host = url.host,
+              let host = url.host?.lowercased(),
               !host.isEmpty
         else { return false }
+        for placeholder in placeholderHosts {
+            if host == placeholder || host.hasSuffix("." + placeholder) {
+                return false
+            }
+        }
         return true
     }
 

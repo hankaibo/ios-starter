@@ -134,6 +134,13 @@ final class StarterCoreTests: XCTestCase {
         )
         XCTAssertFalse(missingHost.hasSubscriptionDisclosureLinks)
         XCTAssertEqual(missingHost.missingSubscriptionLinks, ["termsOfUseURL"])
+
+        let placeholder = StarterLegalLinks(
+            privacyPolicyURL: URL(string: "https://example.com/ios-starter/privacy")!,
+            termsOfUseURL: URL(string: "https://app.test/terms")!
+        )
+        XCTAssertFalse(placeholder.hasSubscriptionDisclosureLinks)
+        XCTAssertEqual(placeholder.missingSubscriptionLinks, ["privacyPolicyURL"])
     }
 
     func testJSONValueIntValueRejectsFractionalNumbers() {

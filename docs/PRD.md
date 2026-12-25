@@ -23,7 +23,7 @@
 
 ### 1.2 当前进展（截至 2026-12-25）
 
-**一句话结论：MVP 代码骨架、11 个 SPM 模块、可运行 DemoApp 工程、37 个单元测试与 App Store 合规接入骨架已经完成并通过本机编译/测试；正式法律文本、真实 Apple 登录、StoreKit 购买、设备端上传、后端联调等端到端验收尚未进行。**
+**一句话结论：MVP 代码骨架、11 个 SPM 模块、可运行 DemoApp 工程、41 个单元测试与 App Store 合规接入骨架已经完成并通过本机编译/测试；正式法律文本、真实 Apple 登录、StoreKit 购买、设备端上传、后端联调等端到端验收尚未进行。**
 
 | 阶段 | 内容 | 状态 |
 | --- | --- | --- |
@@ -31,7 +31,7 @@
 | 仓库与骨架 | `ios-starter` 独立仓库、根 `Package.swift`、11 个 library target + 5 个 test target | 已完成 |
 | 通用模块 | Core / Data / Sync / Auth / Entitlements / Billing / Files / OCR / AI / Workspace / UI | 已实现，macOS 与 iOS Simulator 编译通过 |
 | DemoApp | 依赖全部模块的 SwiftUI 示例 App（条目 / 账户 / 工具三个 Tab） | 已实现并编译通过；**尚未在模拟器或真机上启动点按验证** |
-| 自动化测试 | 37 个 XCTest：Core 9、Data 12、Sync 6、Entitlements 4、AI 6 | 全部通过 |
+| 自动化测试 | 41 个 XCTest：Core 9、Data 14、Sync 8、Entitlements 4、AI 6 | 全部通过 |
 | 合规接入骨架 | 法律链接配置、付费墙/账户页法律入口、订阅披露、隐私清单 `PrivacyInfo.xcprivacy`、注销重授权 | 骨架已实现并编译验证；Demo 使用占位 URL，正式文本/URL/隐私标签/备案由各 App 补齐 |
 | 端到端联调 | 与 `nest-svelte-starter` 的登录、同步、订阅、上传等真实交互 | **未开始** |
 | 业务 App 接入 | myhospital / 天使排班 / danna 接入脚手架 | **未开始** |
@@ -40,7 +40,7 @@
 
 - **iOS 仓库**：
   - MVP 基础版本已推送 `origin/main`（提交 `9c42459`）：`Package.swift` 11 个 SPM 模块（Swift 6，最低 iOS 26 / macOS 26）、11 个模块源码、5 个测试目标、DemoApp 工程（`DemoApp.xcodeproj`、SwiftUI 源码、`Info.plist`、entitlements、工程生成脚本 `generate_project.rb`）、`README.md`、`.gitignore`。
-  - 合规骨架提交 `4bcd26c`（本地 `main`，尚未推送）：`StarterLegalLinks` 配置、`PaywallView` 订阅披露与法律链接校验、`StarterLegalLinksView`、`PrivacyInfo.xcprivacy`、Demo 注销前重新 SIWA 获取 `authorizationCode`，单测增至 25 个（评审修复后 37 个）。
+  - 合规骨架提交 `4bcd26c`（本地 `main`，尚未推送）：`StarterLegalLinks` 配置、`PaywallView` 订阅披露与法律链接校验、`StarterLegalLinksView`、`PrivacyInfo.xcprivacy`、Demo 注销前重新 SIWA 获取 `authorizationCode`，单测增至 25 个（评审修复后 41 个）。
 - **后端仓库**（本地 `main` 提交 `da88855`，尚未推送）：新增 iOS 客户端补充规格文档 `docs/superpowers/specs/2026-12-25-ios-client-design.md`。
 
 ### 1.4 已验证与未验证（避免误解）
@@ -48,7 +48,7 @@
 | 能力 | 已验证 | 尚未验证 |
 | --- | --- | --- |
 | SPM 模块编译 | `swift build`（带本机沙箱绕过参数）通过 | — |
-| 单元测试 | `swift test` 37 个全过（含 `StarterLegalLinks` 校验与评审回归用例） | 无 StarterFiles / StarterAuth / StarterBilling / StarterWorkspace / StarterOCR / StarterUI 的独立单测 |
+| 单元测试 | `swift test` 41 个全过（含 `StarterLegalLinks` 校验、冲突解决与评审回归用例） | 无 StarterFiles / StarterAuth / StarterBilling / StarterWorkspace / StarterOCR / StarterUI 的独立单测 |
 | DemoApp 编译 | `xcodebuild` 针对 generic iOS Simulator 构建成功；`PrivacyInfo.xcprivacy` 已确认打入 `.app` | 模拟器/真机安装启动与界面交互 |
 | 合规骨架 | 法律链接缺失时禁用购买、订阅周期/续费说明/条款入口、账户页法律入口、注销重授权代码与隐私清单均编译通过 | 正式法律文本与 URL、App Store Connect 隐私问卷、真实审核结果、ICP 备案 |
 | Apple 登录 | 代码与 Apple 授权协调器编译通过 | 真实 Apple Team、App ID 能力、identityToken 换 token 全链路 |
@@ -267,7 +267,7 @@ StarterOCR ──► StarterAI
 
 ### 9.1 已完成的自动化验收
 
-- `swift test -Xswiftc -Xfrontend -Xswiftc -disable-sandbox`：37 个测试通过。
+- `swift test -Xswiftc -Xfrontend -Xswiftc -disable-sandbox`：41 个测试通过。
   - StarterCore：JSONValue 整数/浮点往返、ISO8601 解析、APIError 映射、内存安全存储、APIClient 401 刷新重试、`StarterLegalLinks` 订阅披露链接完整性校验。
   - StarterData：游客/租户隔离、未发送修改合并、未同步删除、已同步软删墓碑、Guest 一次性迁移、远端 upsert/delete 应用、游标作用域。
   - StarterSync：push applied → pull 游标推进、conflict 传策略、push 失败标记并抛错。
@@ -300,7 +300,7 @@ StarterOCR ──► StarterAI
 | 里程碑 | 目标 | 状态 | 主要交付 |
 | --- | --- | --- | --- |
 | M0 | 决策确认与规格 | 已完成 | 技术规格 `2026-12-25-ios-client-design.md`，后端提交 `da88855` |
-| M1 | 通用模块 + DemoApp 编译与单测 | 已完成 | `ios-starter` 提交 `9c42459`，合规骨架提交 `4bcd26c`，37 个单测通过，DemoApp 编译通过且隐私清单已打包 |
+| M1 | 通用模块 + DemoApp 编译与单测 | 已完成 | `ios-starter` 提交 `9c42459`，合规骨架提交 `4bcd26c`，41 个单测通过，DemoApp 编译通过且隐私清单已打包 |
 | M2 | 真实环境端到端验收 | 待开始 | 按 §9.2 完成 E2E-01～10；补齐启动/界面问题；确认 App Store Connect / Apple 能力配置 |
 | M3 | 首个业务 App 试点接入 | 待开始 | 选定试点 App；实现 1 个业务 `SyncableModel` + 1 个业务 AI 端点适配器；补接入文档 |
 | M4 | 稳定化与发布准备 | 待评估 | 冲突解决 UI、NWPathMonitor、后台恢复、CI、发布流程、生产 ATS/密钥检查；各 App 替换正式法律 URL/文本、补全隐私清单与隐私问卷、完成 ICP 备案 |
@@ -329,10 +329,10 @@ StarterOCR ──► StarterAI
 | 文件上传 | 无断点续传；后台 URLSession 跨进程恢复未验证；Demo 仅前台触发 | 大文件弱网体验受限；切后台可能中断 | 保持单文件 ≤50 MiB 与明确重试提示；必要时再评估后台恢复 |
 | 权益数据 | 租户 `/usage` 不返回完整 `PlanLimits`；客户端主要依赖 usage + FeatureCatalog | 无法在客户端直接判断 storesMax/membersMax 等未返回上限 | 需要时让后端补字段或由业务接口返回 403 再提示 |
 | 工具链 | 本机 Xcode 27.3 嵌套沙箱需 `-disable-sandbox`；DemoApp 的 `OTHER_SWIFT_FLAGS` 与 `xcodebuild` 命令行参数需带绕过 | 其他开发者或 CI 直接构建可能失败 | README 已写明；在正常 Xcode/CI 环境验证是否需要保留该 flag |
-| 安全配置 | Demo `Info.plist` 打开 `NSAllowsArbitraryLoads` 用于本地 HTTP 联调 | 生产误用会降低 ATS 安全性 | 正式 App 必须删除 ATS 例外并改 HTTPS；M4 加入发布检查清单 |
+| 安全配置 | Demo `Info.plist` 仅打开 `NSAllowsLocalNetworking` 用于本地 HTTP 联调 | 生产误用会降低 ATS 安全性 | 正式 App 必须移除本地网络例外并改 HTTPS；M4 加入发布检查清单 |
 | 合规占位 | Demo 的隐私政策/支持 URL 为 `example.com` 占位，隐私清单 `NSPrivacyCollectedDataTypes` 为空；未做 ICP 备案 | 直接提审会因缺少正式隐私政策/条款或隐私清单不实被拒，国内上架可能受阻 | 各 App 上线前替换正式 URL 与文本、补全隐私清单与 App Store 隐私问卷、完成 ICP 备案；以法务意见为准 |
 | Apple token 撤销 | Demo 注销会重新 SIWA 取 `authorizationCode`，但后端未配置 `APPLE_TEAM_ID`/`APPLE_KEY_ID`/`APPLE_PRIVATE_KEY` 时会跳过撤销 | 账号删了但 Apple 授权未撤销，不符合 5.1.1(v) 最佳实践 | 各 App 后端配置三项 Apple 密钥并验收注销后撤销链路 |
-| 代码卫生 | 各模块与测试仍有空 `Placeholder.swift`；演示工程有开发期产物 | 仓库整洁度与后续维护 | 下一次整理提交时删除占位文件；不阻塞编译 |
+| 代码卫生 | 已清理各模块与测试的空 `Placeholder.swift`；演示工程仍有开发期产物 | 仓库整洁度与后续维护 | 发布前清理演示工程开发期产物 |
 | 测试覆盖 | Auth/Billing/Files/Workspace/OCR/UI 无独立单测；StoreKit/Apple 登录依赖手工验收 | 回归风险集中在这些模块 | M2 补关键 DTO/状态机单测；M4 引入集成测试与 CI |
 
 **待决事项：**

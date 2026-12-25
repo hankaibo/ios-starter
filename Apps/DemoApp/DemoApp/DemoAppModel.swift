@@ -195,13 +195,19 @@ final class DemoAppModel {
                 identityToken: credential.identityToken,
                 displayName: credential.displayName
             )
-            let personal = try await workspace.ensurePersonalTenant()
-            try workspace.migrateGuestData(to: personal.id)
-            entitlements.setTenant(personal.id)
-            reloadLocal()
-            await activateCurrentTenant()
-            await syncNow()
-            statusMessage = "已登录并迁移本地数据到个人租户。"
+            // Auth succeeded; tenant provisioning/migration failures must not be reported
+            // as a failed login (the session is already valid and recovers on retry/relaunch).
+            do {
+                let personal = try await workspace.ensurePersonalTenant()
+                try workspace.migrateGuestData(to: personal.id)
+                entitlements.setTenant(personal.id)
+                reloadLocal()
+                await activateCurrentTenant()
+                await syncNow()
+                statusMessage = "已登录并迁移本地数据到个人租户。"
+            } catch {
+                statusMessage = "已登录，但初始化空间失败：\(error.localizedDescription)。可重新登录或重启应用重试。"
+            }
         } catch AppleSignInError.cancelled {
             statusMessage = nil
         } catch {

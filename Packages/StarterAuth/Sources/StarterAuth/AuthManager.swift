@@ -124,9 +124,9 @@ public final class AuthManager: AuthTokenProviding {
         try await api.exportAccount()
     }
 
-    /// Deletes the account on the backend, then clears local DB/caches via `clearLocal`
-    /// before dropping the session, so a failed local wipe can still be retried without
-    /// leaving the user signed out with stale data on disk.
+    /// Deletes the account on the backend, then wipes local data and always drops the
+    /// session. If the local wipe throws, the error is still surfaced to the caller so the
+    /// UI can report/retry cleanup, but the deleted account never stays signed in.
     public func deleteAccount(
         authorizationCode: String? = nil,
         clearLocal: @MainActor () throws -> Void
@@ -134,8 +134,8 @@ public final class AuthManager: AuthTokenProviding {
         try await api.deleteAccount(authorizationCode: authorizationCode)
         refreshTask?.cancel()
         refreshTask = nil
+        defer { clearSession() }
         try clearLocal()
-        clearSession()
     }
 
     private func clearSession() {

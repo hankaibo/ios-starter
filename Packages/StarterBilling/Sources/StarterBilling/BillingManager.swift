@@ -195,21 +195,55 @@ public final class BillingManager {
     }
 
     private func apply(_ result: AppleSyncResult) {
-        // The sync response is authoritative for this tenant; replace, never merge, stale rows.
+        // A sync response describes one subscription chain. Upsert it and keep other still
+        // active chains (for example during an upgrade/downgrade overlap).
+        let merged = mergeSubscription(result.subscription, into: subscriptionView?.subscriptions ?? [])
         subscriptionView = AppleSubscriptionView(
             subscription: result.subscription,
-            subscriptions: [result.subscription],
+            subscriptions: merged,
             plan: result.plan,
             planSource: result.planSource
         )
     }
 
     private func apply(_ result: AppleRestoreResult) {
-        subscriptionView = AppleSubscriptionView(
-            subscription: result.subscription,
-            subscriptions: result.subscription.map { [$0] } ?? [],
-            plan: result.plan,
-            planSource: result.planSource
-        )
+        if let restored = result.subscription {
+            let merged = mergeSubscription(restored, into: subscriptionView?.subscriptions ?? [])
+            subscriptionView = AppleSubscriptionView(
+                subscription: restored,
+                subscriptions: merged,
+                plan: result.plan,
+                planSource: result.planSource
+            )
+        } else {
+            let active = (subscriptionView?.subscriptions ?? []).filter { subscription in
+                guard let expiresAt = subscription.expiresAt,
+                      let expiry = ISO8601Date.parse(expiresAt)
+                else { return true }
+                return expiry > Date()
+            }
+            subscriptionView = AppleSubscriptionView(
+                subscription: nil,
+                subscriptions: active,
+                plan: result.plan,
+                planSource: result.planSource
+            )
+        }
+    }
+
+    private func mergeSubscription(
+        _ incoming: AppleSubscription,
+        into existing: [AppleSubscription]
+    ) -> [AppleSubscription] {
+        let now = Date()
+        var kept = existing.filter { item in
+            if item.id == incoming.id { return false }
+            guard let expiresAt = item.expiresAt, let expiry = ISO8601Date.parse(expiresAt) else {
+                return true
+            }
+            return expiry > now
+        }
+        kept.append(incoming)
+        return kept
     }
 }
