@@ -74,4 +74,18 @@ final class StarterEntitlementsTests: XCTestCase {
         XCTAssertEqual(fallback.remainingAITokens, 50)
         XCTAssertFalse(fallback.isStorageExhausted)
     }
+
+    @MainActor
+    func testUpdatePlanWithoutUsageDoesNotFabricateZeroLimits() {
+        let client = APIClient(baseURL: URL(string: "https://example.test/api/v1")!)
+        let manager = EntitlementManager(
+            api: EntitlementsAPI(client: client),
+            catalog: catalog,
+            defaults: UserDefaults(suiteName: "StarterEntitlementsTests")!
+        )
+        manager.update(plan: "pro")
+        XCTAssertEqual(manager.plan, "pro")
+        XCTAssertNil(manager.usage)
+        XCTAssertTrue(manager.hasAccess(to: "premiumThemes"))
+    }
 }

@@ -38,20 +38,17 @@ public struct Session: Codable, Sendable, Equatable {
     public var user: TenantAuthUser
     public var accessToken: String
     public var refreshToken: String
-    public var accessTokenExpiresAt: Date?
     public var createdAt: Date
 
     public init(
         user: TenantAuthUser,
         accessToken: String,
         refreshToken: String,
-        accessTokenExpiresAt: Date? = nil,
         createdAt: Date = Date()
     ) {
         self.user = user
         self.accessToken = accessToken
         self.refreshToken = refreshToken
-        self.accessTokenExpiresAt = accessTokenExpiresAt
         self.createdAt = createdAt
     }
 }

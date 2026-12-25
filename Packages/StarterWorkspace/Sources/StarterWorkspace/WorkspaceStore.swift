@@ -135,7 +135,9 @@ public final class WorkspaceStore {
     }
 
     public func changeRole(userId: UUID, role: TenantRole) async throws {
-        guard let tenantId = currentTenant?.id else { return }
+        guard let tenantId = currentTenant?.id else {
+            throw APIError.notFound(message: "No tenant is currently selected.")
+        }
         lastError = nil
         do {
             let updated = try await api.changeRole(tenantId: tenantId, userId: userId, role: role)
@@ -149,7 +151,9 @@ public final class WorkspaceStore {
     }
 
     public func removeMember(userId: UUID) async throws {
-        guard let tenantId = currentTenant?.id else { return }
+        guard let tenantId = currentTenant?.id else {
+            throw APIError.notFound(message: "No tenant is currently selected.")
+        }
         lastError = nil
         do {
             try await api.removeMember(tenantId: tenantId, userId: userId)

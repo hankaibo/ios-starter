@@ -155,6 +155,9 @@ final class DemoAppModel {
     private func activateCurrentTenant() async {
         guard let tenantId = workspace.currentTenantId else { return }
         entitlements.setTenant(tenantId)
+        // Drop the previous tenant's subscription state before loading the new one so a
+        // failed refresh can never leave another tenant's plan on screen.
+        billing.resetSubscription()
         do {
             try await entitlements.refresh(tenantId: tenantId)
         } catch {
@@ -208,8 +211,12 @@ final class DemoAppModel {
 
     func signOutKeepLocalData() async {
         await auth.signOut(clearLocalData: false)
-        billing.stopTransactionUpdates()
-        statusMessage = "已退出登录，本地数据保留在当前设备。"
+        billing.resetSubscription()
+        entitlements.setTenant(nil)
+        // New guest writes must not inherit the signed-out tenant's id.
+        try? workspace.clearSelection()
+        clearExportFile()
+        statusMessage = "已退出登录，本地数据保留在当前设备，重新登录后可见。"
         reloadLocal()
     }
 
@@ -228,8 +235,8 @@ final class DemoAppModel {
             // Re-authorize Sign in with Apple to obtain a fresh authorization code so the backend
             // can exchange and revoke the Apple token (App Store Guideline 5.1.1(v)).
             let credential = try await appleSignIn.signIn()
-            try await auth.deleteAccount(authorizationCode: credential.authorizationCode) { [weak self] in
-                try self?.wipeLocalData()
+            try await auth.deleteAccount(authorizationCode: credential.authorizationCode) { [self] in
+                try wipeLocalData()
             }
             statusMessage = "账号已注销，本地数据已清空。"
         } catch AppleSignInError.cancelled {
@@ -240,14 +247,24 @@ final class DemoAppModel {
     }
 
     private func wipeLocalData() throws {
-        try fileUpload.clearAllLocalFiles()
-        try fileUpload.deleteAllRecords()
+        try fileUpload.wipeLocalFiles()
         try localStore.deleteAllLocalData()
         workspace.resetLocalState()
         entitlements.setTenant(nil)
         billing.reset()
+        clearExportFile()
         exportURL = nil
         reloadLocal()
+    }
+
+    private func clearExportFile() {
+        if let url = exportURL {
+            try? FileManager.default.removeItem(at: url)
+        } else {
+            let fallback = FileManager.default.temporaryDirectory.appendingPathComponent("account-export.json")
+            try? FileManager.default.removeItem(at: fallback)
+        }
+        exportURL = nil
     }
 
     func exportAccount() async {
@@ -257,7 +274,8 @@ final class DemoAppModel {
             let json = try await auth.exportAccount()
             let data = try json.encodedData(pretty: true)
             let url = FileManager.default.temporaryDirectory.appendingPathComponent("account-export.json")
-            try data.write(to: url, options: .atomic)
+            try? FileManager.default.removeItem(at: url)
+            try data.write(to: url, options: [.atomic, .completeFileProtection])
             exportURL = url
             statusMessage = "账号导出已生成，可通过分享按钮保存。"
         } catch {
@@ -507,8 +525,7 @@ final class DemoAppModel {
         func url(_ key: String) -> URL? {
             guard let raw = Bundle.main.object(forInfoDictionaryKey: key) as? String,
                   let url = URL(string: raw),
-                  let scheme = url.scheme?.lowercased(),
-                  scheme == "http" || scheme == "https"
+                  StarterLegalLinks.isUsableLink(url)
             else { return nil }
             return url
         }

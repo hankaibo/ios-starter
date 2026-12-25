@@ -10,6 +10,7 @@ public enum FileUploadError: Error, LocalizedError, Sendable {
     case localFileMissing
     case uploadFailed(status: Int)
     case invalidUploadURL
+    case tenantMismatch
 
     public var errorDescription: String? {
         switch self {
@@ -18,6 +19,7 @@ public enum FileUploadError: Error, LocalizedError, Sendable {
         case .localFileMissing: return "Local file is missing. Please pick the image again."
         case .uploadFailed(let status): return "Direct upload failed (HTTP \(status))."
         case .invalidUploadURL: return "Upload URL is invalid."
+        case .tenantMismatch: return "This local file belongs to another workspace. Save or pick it in the current workspace first."
         }
     }
 }
@@ -129,7 +131,12 @@ public final class FileUploadService {
             throw FileUploadError.fileTooLarge(size)
         }
 
-        record.tenantId = tenantId
+        guard record.tenantId == nil || record.tenantId == tenantId else {
+            throw FileUploadError.tenantMismatch
+        }
+        if record.tenantId == nil {
+            record.tenantId = tenantId
+        }
         record.status = .uploading
         record.lastError = nil
         record.updatedAt = Date()
@@ -216,6 +223,12 @@ public final class FileUploadService {
             try fileManager.removeItem(at: directory)
         }
         try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
+    }
+
+    /// One-call wipe for full local reset: SwiftData file rows plus bytes on disk.
+    public func wipeLocalFiles() throws {
+        try deleteAllRecords()
+        try clearAllLocalFiles()
     }
 
     private static func defaultDirectory(fileManager: FileManager) throws -> URL {

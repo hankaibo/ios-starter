@@ -13,6 +13,8 @@ public final class EntitlementManager {
     private let api: EntitlementsAPI
     private let defaults: UserDefaults
     private let catalog: FeatureCatalog
+    /// Plan reported by a purchase/restore before the next usage refresh lands.
+    private var planOverride: String?
 
     public init(
         api: EntitlementsAPI,
@@ -25,7 +27,7 @@ public final class EntitlementManager {
     }
 
     public var plan: String {
-        usage?.plan ?? "free"
+        usage?.plan ?? planOverride ?? "free"
     }
 
     public var evaluator: EntitlementEvaluator {
@@ -39,6 +41,7 @@ public final class EntitlementManager {
     public func setTenant(_ tenantId: UUID?) {
         currentTenantId = tenantId
         usage = nil
+        planOverride = nil
         guard let tenantId, let data = defaults.data(forKey: cacheKey(tenantId)) else {
             return
         }
@@ -50,6 +53,7 @@ public final class EntitlementManager {
         do {
             let value = try await api.usage(tenantId: tenantId)
             currentTenantId = tenantId
+            planOverride = nil
             usage = value
             if let data = try? JSONEncoder.starter.encode(value) {
                 defaults.set(data, forKey: cacheKey(tenantId))
@@ -60,16 +64,14 @@ public final class EntitlementManager {
         }
     }
 
+    /// Updates the displayed plan without fabricating zero usage/limits. When usage has not
+    /// been loaded yet, the plan override is kept in memory until the next `refresh`.
     public func update(plan: String) {
         guard var current = usage else {
-            usage = TenantUsage(
-                plan: plan,
-                periodEnd: "",
-                storage: .init(usedBytes: 0, limitBytes: 0),
-                ai: .init(month: "", tokens: 0, calls: 0, limitTokens: 0, limitCalls: 0)
-            )
+            planOverride = plan
             return
         }
+        planOverride = nil
         current.plan = plan
         usage = current
         if let tenantId = currentTenantId, let data = try? JSONEncoder.starter.encode(current) {

@@ -85,11 +85,16 @@ public final class AuthManager: AuthTokenProviding {
                 self.session = current
                 self.state = .authenticated(current.user)
                 return pair.accessToken
-            } catch {
+            } catch let error as APIError where error.isUnauthorized {
+                // Only a real auth rejection clears the session. Transport/offline failures
+                // keep the user signed in so the next request can retry the refresh.
                 try? self.sessionStore.clear()
                 self.session = nil
                 self.state = .guest
                 self.lastError = "Session expired. Please sign in again."
+                throw error
+            } catch {
+                self.lastError = error.localizedDescription
                 throw error
             }
         }
@@ -119,7 +124,9 @@ public final class AuthManager: AuthTokenProviding {
         try await api.exportAccount()
     }
 
-    /// Deletes the account on the backend, then clears Keychain, local DB and caches via `clearLocal`.
+    /// Deletes the account on the backend, then clears local DB/caches via `clearLocal`
+    /// before dropping the session, so a failed local wipe can still be retried without
+    /// leaving the user signed out with stale data on disk.
     public func deleteAccount(
         authorizationCode: String? = nil,
         clearLocal: @MainActor () throws -> Void
@@ -127,8 +134,8 @@ public final class AuthManager: AuthTokenProviding {
         try await api.deleteAccount(authorizationCode: authorizationCode)
         refreshTask?.cancel()
         refreshTask = nil
-        clearSession()
         try clearLocal()
+        clearSession()
     }
 
     private func clearSession() {

@@ -264,13 +264,16 @@ public struct PaywallView: View {
                 Text(renewalNotice)
                     .font(.footnote)
                     .foregroundStyle(.secondary)
-                if let termsURL = legalLinks.termsOfUseURL {
+                if let termsURL = legalLinks.termsOfUseURL,
+                   StarterLegalLinks.isUsableLink(termsURL) {
                     Link("用户协议（Terms of Use / EULA）", destination: termsURL)
                 }
-                if let privacyURL = legalLinks.privacyPolicyURL {
+                if let privacyURL = legalLinks.privacyPolicyURL,
+                   StarterLegalLinks.isUsableLink(privacyURL) {
                     Link("隐私政策", destination: privacyURL)
                 }
-                if let supportURL = legalLinks.supportURL {
+                if let supportURL = legalLinks.supportURL,
+                   StarterLegalLinks.isUsableLink(supportURL) {
                     Link("帮助与支持", destination: supportURL)
                 }
                 if !legalLinks.hasSubscriptionDisclosureLinks {

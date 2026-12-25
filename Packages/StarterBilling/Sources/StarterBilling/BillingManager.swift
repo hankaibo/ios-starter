@@ -53,7 +53,7 @@ public final class BillingManager {
         do {
             mappings = try await api.products()
             products = try await Product.products(for: mappings.map(\.productId))
-                .sorted { $0.displayPrice < $1.displayPrice }
+                .sorted { $0.price < $1.price }
         } catch {
             lastError = error.localizedDescription
             throw error
@@ -141,12 +141,14 @@ public final class BillingManager {
                     await MainActor.run {
                         self?.apply(synced)
                     }
+                    // Only finish after the backend accepted the transaction; failures stay
+                    // unfinished so StoreKit redelivers the update on the next launch.
+                    await transaction.finish()
                 } catch {
                     await MainActor.run {
                         self?.lastError = error.localizedDescription
                     }
                 }
-                await transaction.finish()
             }
         }
     }
@@ -154,6 +156,13 @@ public final class BillingManager {
     public func stopTransactionUpdates() {
         updatesTask?.cancel()
         updatesTask = nil
+    }
+
+    /// Clears cached subscription state when switching tenant; keeps the StoreKit catalog.
+    public func resetSubscription() {
+        stopTransactionUpdates()
+        subscriptionView = nil
+        lastError = nil
     }
 
     /// Clears cached store/subscription state after sign-out or account deletion.
@@ -186,9 +195,10 @@ public final class BillingManager {
     }
 
     private func apply(_ result: AppleSyncResult) {
+        // The sync response is authoritative for this tenant; replace, never merge, stale rows.
         subscriptionView = AppleSubscriptionView(
             subscription: result.subscription,
-            subscriptions: subscriptionView?.subscriptions ?? [result.subscription],
+            subscriptions: [result.subscription],
             plan: result.plan,
             planSource: result.planSource
         )
@@ -197,7 +207,7 @@ public final class BillingManager {
     private func apply(_ result: AppleRestoreResult) {
         subscriptionView = AppleSubscriptionView(
             subscription: result.subscription,
-            subscriptions: result.subscription.map { [$0] } ?? (subscriptionView?.subscriptions ?? []),
+            subscriptions: result.subscription.map { [$0] } ?? [],
             plan: result.plan,
             planSource: result.planSource
         )
