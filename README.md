@@ -44,7 +44,7 @@
 ```
 Package.swift                  # 11 个 library + 5 个 test target，iOS 26 / macOS 26
 Packages/<Module>/...          # SPM 模块源码
-Tests/...                      # 25 个 XCTest 单测
+Tests/...                      # 36 个 XCTest 单测
 Apps/DemoApp/                  # 可运行示例 App（Xcode 工程 + 源码 + 工程生成脚本）
 ```
 
@@ -58,7 +58,7 @@ cd ~/project/ios-starter
 # 编译 SPM 包（macOS 目标）
 swift build -Xswiftc -Xfrontend -Xswiftc -disable-sandbox
 
-# 运行全部单元测试（25 个）
+# 运行全部单元测试（36 个）
 swift test -Xswiftc -Xfrontend -Xswiftc -disable-sandbox
 
 # 编译 DemoApp（iOS Simulator；generic 目标不启动模拟器）
@@ -120,7 +120,7 @@ Demo 直接对齐 `nest-svelte-starter` 现有通用接口：
 - **布尔权益**：`FeatureCatalog` 在客户端注册（如 `premiumThemes -> ["pro","max"]`），`EntitlementEvaluator` 根据后端返回的 plan / usage 判断；纯展示能力仅用于 UI 门控，存储、AI 等资源边界仍由后端强校验。
 - **AI 提取**：`StarterAI` 提供协议、Schema 校验和会话状态机，不内置通用“客户端传任意 Schema”的端点；每个 App 后端提供自己的业务提取接口，客户端用 `HTTPAIExtractionClient` 注入 path/body/parser。
 - **同步模型**：业务模型实现 `SyncableModel`（`init()`、`syncResource`、`encodeSyncPayload`、`applySyncPayload`），并在 `onModuleInit` 等价时机通过 `Repository` / `LocalStore` 注册 resource；本地写入与 `PendingOperation` 在同一 `ModelContext` 保存。
-- **登录态与本地数据**：退出登录默认保留本地数据（仍可查看）；显式清除或注销账号才清空本地库与文件缓存。切换不同 Apple 账号时，旧租户的本地数据不会自动迁移到新账号。
+- **登录态与本地数据**：退出登录默认保留本地数据，同时清空当前空间选择并回到游客态：重新登录原账号后旧租户数据仍可查看；登出后在游客态新增的数据会在下次登录时迁移到所选租户。显式清除或注销账号才清空本地库与文件缓存。切换不同 Apple 账号时，旧租户的本地数据不会自动迁移到新账号。
 - **持久化配置**：`StarterConfiguration` 保存 API 地址、Keychain service、clientId 与 `legalLinks`；Demo 的 clientId 首次启动生成并写入 `UserDefaults`。
 
 ## 法律与合规骨架（App 自行填内容）
@@ -129,7 +129,7 @@ Demo 直接对齐 `nest-svelte-starter` 现有通用接口：
 
 | 项目 | 脚手架已提供 | 业务 App 必须补齐 |
 | --- | --- | --- |
-| 隐私政策 / 用户协议 / 支持链接 | `StarterConfiguration.legalLinks`（`privacyPolicyURL` / `termsOfUseURL` / `supportURL`）；Demo 从 `Info.plist` 的 `PRIVACY_POLICY_URL` / `TERMS_OF_USE_URL` / `SUPPORT_URL` 读取 | 正式的 HTTPS 页面与文本；App Store Connect 的隐私政策 URL 与 App 内链接一致 |
+| 隐私政策 / 用户协议 / 支持链接 | `StarterConfiguration.legalLinks`（`privacyPolicyURL` / `termsOfUseURL` / `supportURL`）；Demo 从 `Info.plist` 的 `PRIVACY_POLICY_URL` / `TERMS_OF_USE_URL` / `SUPPORT_URL` 读取；链接必须为 HTTPS 且带 host，否则视为未配置并禁用购买 | 正式的 HTTPS 页面与文本；App Store Connect 的隐私政策 URL 与 App 内链接一致 |
 | 付费墙披露 | `PaywallView` 展示商品名称、订阅周期、价格、自动续费/取消说明、恢复购买与条款/隐私链接；未同时配置隐私政策与用户协议链接时禁用购买并提示 | 按实际产品确认自动续费文案；自定义 EULA 或使用 Apple 标准 EULA |
 | 账户页法律入口 | `StarterLegalLinksView` 展示条款、隐私、支持链接 | 正式 App 必须配置正式链接；Demo 中橙色“未配置”提示仅用于开发期占位 |
 | 账号注销 | `AuthManager.deleteAccount(authorizationCode:)`；Demo 注销前重新走 SIWA 获取新的 `authorizationCode` | 后端配置 `APPLE_TEAM_ID` / `APPLE_KEY_ID` / `APPLE_PRIVATE_KEY` 才能撤销 Apple token；提示用户有效订阅需在 App Store 取消 |
