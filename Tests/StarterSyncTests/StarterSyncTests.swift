@@ -1,0 +1,250 @@
+import Foundation
+import StarterCore
+import StarterData
+import StarterSync
+import XCTest
+
+@MainActor
+final class StarterSyncTests: XCTestCase {
+    private let tenantId = UUID()
+
+    private func makeEngine(storage: FakeSyncStorage) -> SyncEngine {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [SyncMockURLProtocol.self]
+        let session = URLSession(configuration: configuration)
+        let client = APIClient(
+            baseURL: URL(string: "https://example.test/api/v1")!,
+            session: session
+        )
+        return SyncEngine(
+            api: SyncAPI(client: client),
+            storage: storage,
+            clientId: "test-client",
+            policies: ["sample_item": .manual]
+        )
+    }
+
+    private func pendingSnapshot(key: String = "key-1", recordId: UUID = UUID()) -> PendingOperationSnapshot {
+        PendingOperationSnapshot(
+            idempotencyKey: key,
+            resource: "sample_item",
+            recordId: recordId,
+            operation: .upsert,
+            payload: .object(["title": .string("local")]),
+            baseVersion: 0,
+            attempts: 0,
+            lastError: nil,
+            tenantId: tenantId
+        )
+    }
+
+    func testPushAppliedThenPullAdvancesCursorAndAppliesRemoteChanges() async throws {
+        let recordId = UUID()
+        let remoteRecordId = UUID()
+        let storage = FakeSyncStorage(pending: [pendingSnapshot(recordId: recordId)])
+        defer { SyncMockURLProtocol.handler = nil }
+
+        SyncMockURLProtocol.handler = { request in
+            let path = request.url?.path ?? ""
+            if path.hasSuffix("/sync/push") {
+                let body: [String: Any] = [
+                    "results": [[
+                        "idempotencyKey": "key-1",
+                        "resource": "sample_item",
+                        "recordId": recordId.uuidString,
+                        "operation": "upsert",
+                        "status": "applied",
+                        "version": 2,
+                        "seq": "7",
+                        "payload": ["title": "local"],
+                    ]],
+                ]
+                return (200, try JSONSerialization.data(withJSONObject: body))
+            }
+            XCTAssertTrue(path.hasSuffix("/sync/changes"))
+            let body: [String: Any] = [
+                "cursor": "12",
+                "hasMore": false,
+                "changes": [[
+                    "seq": "12",
+                    "resource": "sample_item",
+                    "recordId": remoteRecordId.uuidString,
+                    "operation": "upsert",
+                    "version": 1,
+                    "payload": ["title": "remote"],
+                    "changedAt": "2026-12-25T00:00:00.000Z",
+                ]],
+            ]
+            return (200, try JSONSerialization.data(withJSONObject: body))
+        }
+
+        let summary = try await makeEngine(storage: storage).sync(tenantId: tenantId)
+
+        XCTAssertFalse(summary.skipped)
+        XCTAssertEqual(summary.pushed, 1)
+        XCTAssertEqual(summary.applied, 1)
+        XCTAssertEqual(summary.conflicts, 0)
+        XCTAssertEqual(summary.pulled, 1)
+        XCTAssertEqual(summary.cursor, "12")
+        XCTAssertEqual(storage.applied.count, 1)
+        XCTAssertEqual(storage.applied.first?.version, 2)
+        XCTAssertEqual(storage.applied.first?.idempotencyKey, "key-1")
+        XCTAssertEqual(storage.remoteChanges.count, 1)
+        XCTAssertEqual(storage.remoteChanges.first?.recordId, remoteRecordId)
+        XCTAssertEqual(storage.remoteChanges.first?.version, 1)
+        XCTAssertEqual(storage.cursors["tenant-\(tenantId.uuidString.lowercased())"], "12")
+        XCTAssertTrue(storage.failed.isEmpty)
+    }
+
+    func testConflictIsForwardedWithConfiguredPolicy() async throws {
+        let recordId = UUID()
+        let storage = FakeSyncStorage(pending: [pendingSnapshot(key: "key-c", recordId: recordId)])
+        defer { SyncMockURLProtocol.handler = nil }
+
+        SyncMockURLProtocol.handler = { request in
+            let path = request.url?.path ?? ""
+            if path.hasSuffix("/sync/push") {
+                let body: [String: Any] = [
+                    "results": [[
+                        "idempotencyKey": "key-c",
+                        "resource": "sample_item",
+                        "recordId": recordId.uuidString,
+                        "operation": "upsert",
+                        "status": "conflict",
+                        "version": 5,
+                        "payload": ["title": "server version"],
+                    ]],
+                ]
+                return (200, try JSONSerialization.data(withJSONObject: body))
+            }
+            return (200, Data(#"{"cursor":"0","hasMore":false,"changes":[]}"#.utf8))
+        }
+
+        let summary = try await makeEngine(storage: storage).sync(tenantId: tenantId)
+
+        XCTAssertEqual(summary.pushed, 1)
+        XCTAssertEqual(summary.applied, 0)
+        XCTAssertEqual(summary.conflicts, 1)
+        XCTAssertEqual(summary.pulled, 0)
+        XCTAssertEqual(storage.conflicts.count, 1)
+        XCTAssertEqual(storage.conflicts.first?.version, 5)
+        XCTAssertEqual(storage.conflicts.first?.payload?["title"]?.stringValue, "server version")
+        if case .manual? = storage.policiesSeen["sample_item"] {
+            // Expected policy from the engine configuration.
+        } else {
+            XCTFail("Expected manual conflict policy to be forwarded")
+        }
+        XCTAssertTrue(storage.applied.isEmpty)
+    }
+
+    func testPushFailureMarksEveryPendingOperationAndRethrows() async throws {
+        let storage = FakeSyncStorage(pending: [
+            pendingSnapshot(key: "key-1"),
+            pendingSnapshot(key: "key-2"),
+        ])
+        defer { SyncMockURLProtocol.handler = nil }
+
+        SyncMockURLProtocol.handler = { _ in
+            (500, Data(#"{"message":"database down"}"#.utf8))
+        }
+
+        do {
+            _ = try await makeEngine(storage: storage).sync(tenantId: tenantId)
+            XCTFail("Expected sync to throw")
+        } catch let error as APIError {
+            XCTAssertEqual(error.errorDescription, "database down")
+        }
+
+        XCTAssertEqual(Set(storage.failed.map(\.key)), ["key-1", "key-2"])
+        XCTAssertTrue(storage.applied.isEmpty)
+        XCTAssertTrue(storage.remoteChanges.isEmpty)
+        XCTAssertTrue(storage.cursors.isEmpty)
+    }
+}
+
+@MainActor
+private final class FakeSyncStorage: SyncLocalStoring, @unchecked Sendable {
+    var pending: [PendingOperationSnapshot]
+    var applied: [AppliedMutation] = []
+    var conflicts: [MutationConflict] = []
+    var failed: [(key: String, error: String)] = []
+    var remoteChanges: [RemoteSyncChange] = []
+    var cursors: [String: String] = [:]
+    var policiesSeen: [String: ConflictPolicy] = [:]
+
+    init(pending: [PendingOperationSnapshot]) {
+        self.pending = pending
+    }
+
+    func pendingOperations(tenantId: UUID?) throws -> [PendingOperationSnapshot] {
+        pending.filter { $0.tenantId == tenantId }
+    }
+
+    func markMutationApplied(_ applied: AppliedMutation, tenantId: UUID) throws {
+        self.applied.append(applied)
+        pending.removeAll { $0.idempotencyKey == applied.idempotencyKey }
+    }
+
+    func markConflicts(
+        _ conflicts: [MutationConflict],
+        tenantId: UUID,
+        policies: [String: ConflictPolicy]
+    ) throws {
+        self.conflicts.append(contentsOf: conflicts)
+        self.policiesSeen = policies
+        for conflict in conflicts {
+            pending.removeAll { $0.idempotencyKey == conflict.idempotencyKey }
+        }
+    }
+
+    func markMutationFailed(idempotencyKey: String, error: String) throws {
+        failed.append((idempotencyKey, error))
+    }
+
+    func applyRemoteChanges(
+        _ changes: [RemoteSyncChange],
+        tenantId: UUID,
+        policies: [String: ConflictPolicy]
+    ) throws -> Int {
+        remoteChanges.append(contentsOf: changes)
+        return changes.count
+    }
+
+    func cursor(scope: String) throws -> String {
+        cursors[scope] ?? "0"
+    }
+
+    func setCursor(_ cursor: String, scope: String) throws {
+        cursors[scope] = cursor
+    }
+}
+
+private final class SyncMockURLProtocol: URLProtocol {
+    nonisolated(unsafe) static var handler: ((URLRequest) throws -> (Int, Data))?
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let handler = Self.handler else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+            return
+        }
+        do {
+            let (status, data) = try handler(request)
+            let response = HTTPURLResponse(
+                url: request.url!,
+                statusCode: status,
+                httpVersion: "HTTP/1.1",
+                headerFields: ["Content-Type": "application/json"]
+            )!
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: data)
+            client?.urlProtocolDidFinishLoading(self)
+        } catch {
+            client?.urlProtocol(self, didFailWithError: error)
+        }
+    }
+
+    override func stopLoading() {}
+}

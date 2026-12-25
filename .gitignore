@@ -1,0 +1,18 @@
+# Build outputs
+.build/
+.build-*/
+DerivedData/
+Apps/DemoApp/build/
+
+# SwiftPM
+.swiftpm/
+Package.resolved
+
+# Xcode per-user state
+*.xcuserstate
+xcuserdata/
+*.xccheckout
+*.xcscmblueprint
+
+# macOS
+.DS_Store

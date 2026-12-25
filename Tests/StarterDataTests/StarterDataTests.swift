@@ -1,0 +1,206 @@
+import Foundation
+import StarterCore
+@testable import StarterData
+import SwiftData
+import XCTest
+
+@Model
+final class TestItem: SyncableModel {
+    @Attribute(.unique) var id: UUID
+    var tenantId: UUID?
+    var createdAt: Date
+    var updatedAt: Date
+    var serverVersion: Int?
+    var syncStateRaw: String
+    var deletedAt: Date?
+    var lastSyncedAt: Date?
+    var title: String
+    var note: String?
+
+    init() {
+        self.id = UUID()
+        self.tenantId = nil
+        self.createdAt = Date()
+        self.updatedAt = Date()
+        self.serverVersion = nil
+        self.syncStateRaw = SyncState.localOnly.rawValue
+        self.deletedAt = nil
+        self.lastSyncedAt = nil
+        self.title = ""
+        self.note = nil
+    }
+
+    static var syncResource: String { "test_item" }
+
+    func encodeSyncPayload() throws -> JSONValue {
+        .object(["title": .string(title), "note": note.map(JSONValue.string) ?? .null])
+    }
+
+    func applySyncPayload(_ payload: JSONValue) throws {
+        if let title = payload["title"]?.stringValue { self.title = title }
+        if let note = payload["note"] { self.note = note.stringValue }
+    }
+}
+
+@MainActor
+final class StarterDataTests: XCTestCase {
+    private func makeStore() throws -> LocalStore {
+        let container = try LocalStore.makeContainer(additionalModels: [TestItem.self], inMemory: true)
+        return LocalStore(container: container)
+    }
+
+    func testGuestAndTenantScopesAreIsolated() throws {
+        let store = try makeStore()
+        let guest = Repository<TestItem>(store: store, tenantId: nil)
+        let tenant = Repository<TestItem>(store: store, tenantId: UUID())
+
+        let item = TestItem()
+        item.title = "guest item"
+        try guest.insert(item)
+
+        XCTAssertEqual(try guest.fetchAll().map(\.title), ["guest item"])
+        XCTAssertTrue(try tenant.fetchAll().isEmpty)
+        XCTAssertEqual(try store.pendingOperations(tenantId: nil).count, 1)
+        XCTAssertTrue(try store.pendingOperations(tenantId: tenant.tenantId).isEmpty)
+    }
+
+    func testUnattemptedEditsCoalesceIntoOnePendingUpsert() throws {
+        let store = try makeStore()
+        let repo = Repository<TestItem>(store: store, tenantId: nil)
+        let item = TestItem()
+        item.title = "v1"
+        try repo.insert(item)
+        try repo.update(item) {
+            $0.title = "v2"
+            $0.note = "latest"
+        }
+
+        let operations = try store.pendingOperations(tenantId: nil)
+        XCTAssertEqual(operations.count, 1)
+        XCTAssertEqual(operations.first?.operation, .upsert)
+        XCTAssertEqual(operations.first?.payload?["title"]?.stringValue, "v2")
+        XCTAssertEqual(operations.first?.payload?["note"]?.stringValue, "latest")
+        XCTAssertEqual(operations.first?.baseVersion, 0)
+        XCTAssertEqual(try repo.fetchAll().first?.title, "v2")
+    }
+
+    func testDeletingUnsyncedRecordRemovesRowAndQueue() throws {
+        let store = try makeStore()
+        let repo = Repository<TestItem>(store: store, tenantId: nil)
+        let item = TestItem()
+        item.title = "draft"
+        try repo.insert(item)
+
+        try repo.delete(item)
+
+        XCTAssertTrue(try repo.fetchAll(includeDeleted: true).isEmpty)
+        XCTAssertTrue(try store.pendingOperations(tenantId: nil).isEmpty)
+    }
+
+    func testDeletingSyncedRecordCreatesSoftDeleteTombstone() throws {
+        let store = try makeStore()
+        let repo = Repository<TestItem>(store: store, tenantId: nil)
+        let item = TestItem()
+        item.title = "synced"
+        try repo.insert(item)
+        item.serverVersion = 3
+        item.syncState = .synced
+        store.removePendingOperations(recordId: item.id, tenantId: nil)
+        try store.save()
+
+        try repo.delete(item)
+
+        XCTAssertTrue(try repo.fetchAll().isEmpty)
+        let tombstone = try XCTUnwrap(try repo.fetchAll(includeDeleted: true).first)
+        XCTAssertNotNil(tombstone.deletedAt)
+        XCTAssertEqual(tombstone.syncState, .pendingDelete)
+        let operations = try store.pendingOperations(tenantId: nil)
+        XCTAssertEqual(operations.count, 1)
+        XCTAssertEqual(operations.first?.operation, .delete)
+        XCTAssertNil(operations.first?.payload)
+        XCTAssertEqual(operations.first?.baseVersion, 3)
+    }
+
+    func testGuestMigrationMovesRecordsAndQueueOnlyOnce() throws {
+        let store = try makeStore()
+        let guest = Repository<TestItem>(store: store, tenantId: nil)
+        for title in ["a", "b"] {
+            let item = TestItem()
+            item.title = title
+            try guest.insert(item)
+        }
+
+        let personalId = UUID()
+        try store.migrateGuestData(to: personalId)
+
+        let personal = Repository<TestItem>(store: store, tenantId: personalId)
+        XCTAssertEqual(Set(try personal.fetchAll().map(\.title)), ["a", "b"])
+        XCTAssertTrue(try guest.fetchAll().isEmpty)
+        XCTAssertEqual(try store.pendingOperations(tenantId: personalId).count, 2)
+        XCTAssertTrue(try store.pendingOperations(tenantId: nil).isEmpty)
+
+        // A second login/tenant must not migrate records again.
+        let anotherTenant = UUID()
+        try store.migrateGuestData(to: anotherTenant)
+        XCTAssertEqual(try personal.fetchAll().count, 2)
+        XCTAssertTrue(try Repository<TestItem>(store: store, tenantId: anotherTenant).fetchAll().isEmpty)
+        XCTAssertEqual(try store.workspaceState().currentTenantId, anotherTenant)
+    }
+
+    func testRemoteUpsertAndDeleteApplyToLocalStore() throws {
+        let store = try makeStore()
+        let tenantId = UUID()
+        let repo = Repository<TestItem>(store: store, tenantId: tenantId)
+        let remoteId = UUID()
+
+        let applied = try store.applyRemoteChanges(
+            [
+                RemoteSyncChange(
+                    seq: "1",
+                    resource: TestItem.syncResource,
+                    recordId: remoteId,
+                    operation: .upsert,
+                    version: 1,
+                    payload: .object(["title": .string("from server"), "note": .string("remote note")]),
+                    changedAt: Date()
+                ),
+            ],
+            tenantId: tenantId,
+            policies: [:]
+        )
+
+        XCTAssertEqual(applied, 1)
+        let fetched = try XCTUnwrap(try repo.fetchAll().first)
+        XCTAssertEqual(fetched.id, remoteId)
+        XCTAssertEqual(fetched.title, "from server")
+        XCTAssertEqual(fetched.note, "remote note")
+        XCTAssertEqual(fetched.serverVersion, 1)
+        XCTAssertEqual(fetched.syncState, .synced)
+
+        let deleted = try store.applyRemoteChanges(
+            [
+                RemoteSyncChange(
+                    seq: "2",
+                    resource: TestItem.syncResource,
+                    recordId: remoteId,
+                    operation: .delete,
+                    version: 2,
+                    payload: nil,
+                    changedAt: Date()
+                ),
+            ],
+            tenantId: tenantId,
+            policies: [:]
+        )
+        XCTAssertEqual(deleted, 1)
+        XCTAssertTrue(try repo.fetchAll(includeDeleted: true).isEmpty)
+    }
+
+    func testCursorIsScopedAndDefaultsToZero() throws {
+        let store = try makeStore()
+        XCTAssertEqual(try store.cursor(scope: "tenant-a"), "0")
+        try store.setCursor("42", scope: "tenant-a")
+        XCTAssertEqual(try store.cursor(scope: "tenant-a"), "42")
+        XCTAssertEqual(try store.cursor(scope: "tenant-b"), "0")
+    }
+}

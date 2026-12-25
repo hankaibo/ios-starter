@@ -1,0 +1,390 @@
+import Foundation
+import StarterCore
+import SwiftData
+
+/// Main-actor owner of the SwiftData stack and the single local `ModelContext`.
+///
+/// `Repository` is the only business read/write entry point. Sync coordination goes through
+/// `pendingOperations` / `markMutationApplied` / `applyRemoteChanges` below.
+@MainActor
+public final class LocalStore {
+    public let container: ModelContainer
+    public let context: ModelContext
+    private let registry = SyncModelRegistry()
+
+    public init(container: ModelContainer) {
+        self.container = container
+        self.context = ModelContext(container)
+        self.context.autosaveEnabled = false
+    }
+
+    public static func makeContainer(
+        additionalModels: [any PersistentModel.Type] = [],
+        inMemory: Bool = false,
+        migrationPlan: (any SchemaMigrationPlan.Type)? = nil
+    ) throws -> ModelContainer {
+        let schema = Schema(StarterDataSchemaV1.models + additionalModels)
+        let configuration = ModelConfiguration(
+            "StarterData",
+            schema: schema,
+            isStoredInMemoryOnly: inMemory
+        )
+        return try ModelContainer(
+            for: schema,
+            migrationPlan: migrationPlan,
+            configurations: [configuration]
+        )
+    }
+
+    public func register<Model: SyncableModel>(_ type: Model.Type) {
+        registry.register(type)
+    }
+
+    public func save() throws {
+        if context.hasChanges {
+            try context.save()
+        }
+    }
+
+    // MARK: - Local writes
+
+    public func insert<Model: SyncableModel>(_ model: Model, tenantId: UUID?) throws {
+        let now = Date()
+        model.tenantId = tenantId
+        model.createdAt = now
+        model.updatedAt = now
+        model.serverVersion = nil
+        model.syncState = .pendingUpsert
+        model.deletedAt = nil
+        model.lastSyncedAt = nil
+        context.insert(model)
+        try enqueue(
+            model: model,
+            tenantId: tenantId,
+            operation: .upsert,
+            payload: try model.encodeSyncPayload(),
+            baseVersion: 0
+        )
+        try save()
+    }
+
+    public func update<Model: SyncableModel>(
+        _ model: Model,
+        tenantId: UUID?,
+        mutate: (Model) -> Void
+    ) throws {
+        mutate(model)
+        model.updatedAt = Date()
+        model.deletedAt = nil
+        model.syncState = .pendingUpsert
+        try enqueue(
+            model: model,
+            tenantId: tenantId,
+            operation: .upsert,
+            payload: try model.encodeSyncPayload(),
+            baseVersion: model.serverVersion ?? 0
+        )
+        try save()
+    }
+
+    public func delete<Model: SyncableModel>(_ model: Model, tenantId: UUID?) throws {
+        let key = PendingOperation.uniqueKey(recordId: model.id, tenantId: tenantId)
+        if model.serverVersion == nil {
+            removePendingOperations(recordId: model.id, tenantId: tenantId)
+            context.delete(model)
+            try save()
+            return
+        }
+        let now = Date()
+        model.deletedAt = now
+        model.updatedAt = now
+        model.syncState = .pendingDelete
+        try enqueue(
+            model: model,
+            tenantId: tenantId,
+            operation: .delete,
+            payload: nil,
+            baseVersion: model.serverVersion ?? 0
+        )
+        _ = key
+        try save()
+    }
+
+    // MARK: - Pending queue
+
+    /// Coalesce only un-attempted operations. Once a push may have reached the server,
+    /// its idempotency key stays immutable and a new mutation gets a new key.
+    private func enqueue<Model: SyncableModel>(
+        model: Model,
+        tenantId: UUID?,
+        operation: SyncOperation,
+        payload: JSONValue?,
+        baseVersion: Int
+    ) throws {
+        let operations = try context.fetch(FetchDescriptor<PendingOperation>())
+            .filter { $0.recordId == model.id && $0.tenantId == tenantId }
+            .sorted { $0.createdAt < $1.createdAt }
+
+        if let last = operations.last, last.attempts == 0 {
+            last.resource = Model.syncResource
+            last.operation = operation
+            last.payload = payload
+            last.baseVersion = baseVersion
+            last.lastError = nil
+        } else {
+            let item = PendingOperation(
+                idempotencyKey: UUID().uuidString,
+                resource: Model.syncResource,
+                recordId: model.id,
+                operation: operation,
+                payload: payload,
+                baseVersion: baseVersion,
+                tenantId: tenantId
+            )
+            context.insert(item)
+        }
+    }
+
+    public func pendingOperations(tenantId: UUID?) throws -> [PendingOperationSnapshot] {
+        try context.fetch(FetchDescriptor<PendingOperation>())
+            .filter { $0.tenantId == tenantId }
+            .sorted { $0.createdAt < $1.createdAt }
+            .map { operation in
+                PendingOperationSnapshot(
+                    idempotencyKey: operation.idempotencyKey,
+                    resource: operation.resource,
+                    recordId: operation.recordId,
+                    operation: operation.operation,
+                    payload: operation.payload,
+                    baseVersion: operation.baseVersion,
+                    attempts: operation.attempts,
+                    lastError: operation.lastError,
+                    tenantId: operation.tenantId
+                )
+            }
+    }
+
+    func hasPendingOperation(recordId: UUID, tenantId: UUID?) -> Bool {
+        let operations = (try? context.fetch(FetchDescriptor<PendingOperation>())) ?? []
+        return operations.contains { $0.recordId == recordId && $0.tenantId == tenantId }
+    }
+
+    func removePendingOperations(
+        recordId: UUID,
+        tenantId: UUID?,
+        excludingKey: String? = nil
+    ) {
+        let operations = (try? context.fetch(FetchDescriptor<PendingOperation>())) ?? []
+        for operation in operations
+        where operation.recordId == recordId
+            && operation.tenantId == tenantId
+            && operation.idempotencyKey != excludingKey {
+            context.delete(operation)
+        }
+    }
+
+    // MARK: - Push results
+
+    public func markMutationApplied(_ applied: AppliedMutation, tenantId: UUID) throws {
+        let operations = try context.fetch(FetchDescriptor<PendingOperation>())
+        guard let operation = operations.first(where: { $0.idempotencyKey == applied.idempotencyKey }) else {
+            return
+        }
+        let resource = operation.resource
+        context.delete(operation)
+        try registry.handler(for: resource)?.applyApplied(self, applied, tenantId)
+        try save()
+    }
+
+    public func markConflicts(
+        _ conflicts: [MutationConflict],
+        tenantId: UUID,
+        policies: [String: ConflictPolicy]
+    ) throws {
+        let operations = try context.fetch(FetchDescriptor<PendingOperation>())
+        for conflict in conflicts {
+            guard let operation = operations.first(where: { $0.idempotencyKey == conflict.idempotencyKey }) else {
+                continue
+            }
+            let policy = policies[conflict.resource] ?? .manual
+            try registry.handler(for: conflict.resource)?.applyConflict(
+                self,
+                conflict,
+                operation,
+                tenantId,
+                policy
+            )
+        }
+        try save()
+    }
+
+    public func markMutationFailed(idempotencyKey: String, error: String) throws {
+        let operations = try context.fetch(FetchDescriptor<PendingOperation>())
+        guard let operation = operations.first(where: { $0.idempotencyKey == idempotencyKey }) else {
+            return
+        }
+        operation.attempts += 1
+        operation.lastError = String(error.prefix(500))
+        try save()
+    }
+
+    // MARK: - Pull
+
+    /// Applies one page of remote changes. Cursor persistence is the caller's responsibility so
+    /// the cursor only advances after a page is fully applied.
+    @discardableResult
+    public func applyRemoteChanges(
+        _ changes: [RemoteSyncChange],
+        tenantId: UUID,
+        policies: [String: ConflictPolicy]
+    ) throws -> Int {
+        var appliedCount = 0
+        for change in changes {
+            guard let handler = registry.handler(for: change.resource) else {
+                continue
+            }
+            let policy = policies[change.resource] ?? .manual
+            try handler.applyRemote(self, change, tenantId, policy)
+            appliedCount += 1
+        }
+        try save()
+        return appliedCount
+    }
+
+    public func cursor(scope: String) throws -> String {
+        let states = try context.fetch(FetchDescriptor<SyncCursorState>())
+        return states.first(where: { $0.scopeKey == scope })?.cursor ?? "0"
+    }
+
+    public func setCursor(_ cursor: String, scope: String) throws {
+        let states = try context.fetch(FetchDescriptor<SyncCursorState>())
+        if let state = states.first(where: { $0.scopeKey == scope }) {
+            state.cursor = cursor
+            state.updatedAt = Date()
+        } else {
+            context.insert(SyncCursorState(scopeKey: scope, cursor: cursor))
+        }
+        try save()
+    }
+
+    // MARK: - Conflicts
+
+    public func conflicts(tenantId: UUID?) throws -> [SyncConflictSnapshot] {
+        try context.fetch(FetchDescriptor<SyncConflictRecord>())
+            .filter { $0.tenantId == tenantId && $0.resolvedAt == nil }
+            .sorted { $0.createdAt > $1.createdAt }
+            .map {
+                SyncConflictSnapshot(
+                    id: $0.id,
+                    resource: $0.resource,
+                    recordId: $0.recordId,
+                    tenantId: $0.tenantId,
+                    localPayload: $0.localPayload,
+                    remotePayload: $0.remotePayload,
+                    remoteVersion: $0.remoteVersion,
+                    createdAt: $0.createdAt
+                )
+            }
+    }
+
+    func recordConflict(
+        resource: String,
+        recordId: UUID,
+        tenantId: UUID?,
+        localPayload: JSONValue?,
+        remotePayload: JSONValue?,
+        remoteVersion: Int
+    ) {
+        let conflicts = (try? context.fetch(FetchDescriptor<SyncConflictRecord>())) ?? []
+        if conflicts.contains(where: {
+            $0.resource == resource
+                && $0.recordId == recordId
+                && $0.tenantId == tenantId
+                && $0.resolvedAt == nil
+        }) {
+            return
+        }
+        context.insert(
+            SyncConflictRecord(
+                resource: resource,
+                recordId: recordId,
+                tenantId: tenantId,
+                localPayload: localPayload,
+                remotePayload: remotePayload,
+                remoteVersion: remoteVersion
+            )
+        )
+    }
+
+    // MARK: - Workspace / guest migration
+
+    public func workspaceState() throws -> LocalWorkspaceState {
+        let states = try context.fetch(FetchDescriptor<LocalWorkspaceState>())
+        if let state = states.first(where: { $0.key == "default" }) {
+            return state
+        }
+        let state = LocalWorkspaceState()
+        context.insert(state)
+        try save()
+        return state
+    }
+
+    public func setCurrentTenant(_ tenantId: UUID?) throws {
+        let state = try workspaceState()
+        state.currentTenantId = tenantId
+        state.updatedAt = Date()
+        try save()
+    }
+
+    /// Deletes all registered business models and starter sync metadata for an explicit
+    /// "delete account / clear local data" action. Files live in StarterFiles and are cleared separately.
+    public func deleteAllLocalData() throws {
+        for handler in registry.allHandlers() {
+            try handler.deleteAll(context)
+        }
+        for item in try context.fetch(FetchDescriptor<PendingOperation>()) {
+            context.delete(item)
+        }
+        for item in try context.fetch(FetchDescriptor<SyncCursorState>()) {
+            context.delete(item)
+        }
+        for item in try context.fetch(FetchDescriptor<SyncConflictRecord>()) {
+            context.delete(item)
+        }
+        for item in try context.fetch(FetchDescriptor<LocalWorkspaceState>()) {
+            context.delete(item)
+        }
+        try save()
+    }
+
+    /// Moves all guest records and queued operations into the personal tenant exactly once.
+    public func migrateGuestData(to tenantId: UUID) throws {
+        let state = try workspaceState()
+        guard !state.guestMigrated else {
+            state.currentTenantId = tenantId
+            state.updatedAt = Date()
+            try save()
+            return
+        }
+
+        for handler in registry.allHandlers() {
+            try handler.reassignGuest(context, tenantId)
+        }
+
+        let operations = try context.fetch(FetchDescriptor<PendingOperation>())
+        for operation in operations where operation.tenantId == nil {
+            operation.tenantId = tenantId
+        }
+
+        state.currentTenantId = tenantId
+        state.guestMigrated = true
+        state.updatedAt = Date()
+        try save()
+    }
+}
+
+extension PendingOperation {
+    static func uniqueKey(recordId: UUID, tenantId: UUID?) -> String {
+        "\(recordId.uuidString)-\(tenantId?.uuidString ?? "guest")"
+    }
+}
