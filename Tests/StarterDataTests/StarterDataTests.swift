@@ -84,6 +84,42 @@ final class StarterDataTests: XCTestCase {
         XCTAssertEqual(try repo.fetchAll().first?.title, "v2")
     }
 
+    func testSentOperationKeyIsNeverReusedForLaterEditsEvenAfterRetry() throws {
+        let store = try makeStore()
+        let tenant = UUID()
+        let repo = Repository<TestItem>(store: store, tenantId: tenant)
+        let item = TestItem()
+        item.title = "v1"
+        try repo.insert(item)
+        let firstKey = try XCTUnwrap(try store.pendingOperations(tenantId: tenant).first?.idempotencyKey)
+
+        // Before the push response arrives, the key is frozen (e.g. app killed after commit).
+        try store.markMutationAttempted(idempotencyKeys: [firstKey])
+        try repo.update(item) { $0.title = "v2" }
+
+        let afterEdit = try store.pendingOperations(tenantId: tenant)
+        XCTAssertEqual(afterEdit.count, 2)
+        XCTAssertEqual(afterEdit[0].idempotencyKey, firstKey)
+        XCTAssertEqual(afterEdit[0].payload?["title"]?.stringValue, "v1")
+        XCTAssertNotEqual(afterEdit[1].idempotencyKey, firstKey)
+        XCTAssertEqual(afterEdit[1].payload?["title"]?.stringValue, "v2")
+
+        // Dead-letter the first op, then reset retries: its key remains non-coalescable.
+        try store.markMutationFailed(idempotencyKey: firstKey, error: "conflict", deadLetterAttempts: 5)
+        try store.retryFailedOperations(tenantId: tenant)
+        try repo.update(item) { $0.title = "v3" }
+
+        // The unattempted second operation coalesces with v3; the sent first key stays frozen.
+        let afterRetryEdit = try store.pendingOperations(tenantId: tenant)
+        XCTAssertEqual(afterRetryEdit.count, 2)
+        XCTAssertEqual(afterRetryEdit[0].idempotencyKey, firstKey)
+        XCTAssertEqual(afterRetryEdit[0].attempts, 0)
+        XCTAssertNotNil(afterRetryEdit[0].lastAttemptAt)
+        XCTAssertEqual(afterRetryEdit[0].payload?["title"]?.stringValue, "v1")
+        XCTAssertEqual(afterRetryEdit[1].payload?["title"]?.stringValue, "v3")
+        XCTAssertNotEqual(afterRetryEdit[1].idempotencyKey, firstKey)
+    }
+
     func testDeletingUnsyncedRecordRemovesRowAndQueue() throws {
         let store = try makeStore()
         let repo = Repository<TestItem>(store: store, tenantId: nil)

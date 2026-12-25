@@ -8,12 +8,21 @@ import StarterData
 public protocol SyncLocalStoring: AnyObject, Sendable {
     @MainActor func pendingOperations(tenantId: UUID?) throws -> [PendingOperationSnapshot]
     @MainActor func markMutationApplied(_ applied: AppliedMutation, tenantId: UUID) throws
+    /// Persists that these operations are about to be sent, freezing their idempotency keys
+    /// even if the process dies before the push response is recorded.
+    @MainActor func markMutationAttempted(idempotencyKeys: [String]) throws
     @MainActor func markConflicts(
         _ conflicts: [MutationConflict],
         tenantId: UUID,
         policies: [String: ConflictPolicy]
     ) throws
-    @MainActor func markMutationFailed(idempotencyKey: String, error: String) throws
+    /// Increments the attempt counter. When `deadLetterAttempts` is provided the operation is
+    /// immediately parked at that attempt cap so it no longer blocks or retries automatically.
+    @MainActor func markMutationFailed(
+        idempotencyKey: String,
+        error: String,
+        deadLetterAttempts: Int?
+    ) throws
     @MainActor func applyRemoteChanges(
         _ changes: [RemoteSyncChange],
         tenantId: UUID,
@@ -262,6 +271,11 @@ public actor SyncEngine {
                 )
             }
 
+            // Freeze idempotency keys before the request leaves the device. If the app is
+            // killed after the server commits, a later edit gets a fresh key instead of
+            // reusing one the server already recorded with a different payload.
+            try await storage.markMutationAttempted(idempotencyKeys: changes.map(\.idempotencyKey))
+
             let response: SyncPushResponse
             do {
                 response = try await api.push(tenantId: tenantId, clientId: clientId, changes: changes)
@@ -269,7 +283,8 @@ public actor SyncEngine {
                 for item in batch {
                     try? await storage.markMutationFailed(
                         idempotencyKey: item.idempotencyKey,
-                        error: String(describing: error)
+                        error: String(describing: error),
+                        deadLetterAttempts: nil
                     )
                 }
                 throw error
@@ -279,7 +294,8 @@ public actor SyncEngine {
             for item in batch where !returnedKeys.contains(item.idempotencyKey) {
                 try? await storage.markMutationFailed(
                     idempotencyKey: item.idempotencyKey,
-                    error: "Server push response did not include this change."
+                    error: "Server push response did not include this change.",
+                    deadLetterAttempts: nil
                 )
             }
 
@@ -307,6 +323,18 @@ public actor SyncEngine {
                     )
                     try await storage.markConflicts([conflict], tenantId: tenantId, policies: policies)
                     summary.conflicts += 1
+                case .failed:
+                    // Isolate the rejected change as a dead letter: healthy changes in this
+                    // batch and the pull phase still proceed. The user can retry failed
+                    // operations explicitly after fixing the cause.
+                    let code = result.errorCode ?? "sync_failed"
+                    let message = result.errorMessage ?? "Server rejected sync change"
+                    try await storage.markMutationFailed(
+                        idempotencyKey: result.idempotencyKey,
+                        error: "[\(code)] \(message)",
+                        deadLetterAttempts: Self.maxPushAttempts
+                    )
+                    summary.failed += 1
                 }
             }
             summary.pushed += changes.count

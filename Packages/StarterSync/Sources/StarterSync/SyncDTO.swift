@@ -46,10 +46,15 @@ public struct SyncPushResult: Codable, Sendable {
     public var version: Int
     public var seq: String?
     public var payload: JSONValue?
+    public var errorCode: String?
+    public var errorMessage: String?
 
     public enum Status: String, Codable, Sendable {
         case applied
         case conflict
+        /// The server rejected this single change (4xx/business error/idempotency-key reuse).
+        /// Other changes in the same batch still apply.
+        case failed
     }
 }
 
@@ -83,6 +88,9 @@ public struct SyncRunSummary: Sendable, Equatable {
     public var cursor: String
     /// Pending operations not pushed this run because of retry backoff or dead-letter cap.
     public var deferred: Int
+    /// Changes the server explicitly rejected in this run; they are dead-lettered locally
+    /// (skipped by later passes until `retryFailedOperations` is called).
+    public var failed: Int
 
     public init(
         skipped: Bool = false,
@@ -91,7 +99,8 @@ public struct SyncRunSummary: Sendable, Equatable {
         conflicts: Int = 0,
         pulled: Int = 0,
         cursor: String = "0",
-        deferred: Int = 0
+        deferred: Int = 0,
+        failed: Int = 0
     ) {
         self.skipped = skipped
         self.pushed = pushed
@@ -100,5 +109,6 @@ public struct SyncRunSummary: Sendable, Equatable {
         self.pulled = pulled
         self.cursor = cursor
         self.deferred = deferred
+        self.failed = failed
     }
 }

@@ -200,6 +200,93 @@ final class StarterSyncTests: XCTestCase {
         XCTAssertEqual(storage.failed.map(\.key), ["key-missing"])
     }
 
+    func testFailedPushResultDeadLettersOnlyThatChangeAndStillPulls() async throws {
+        let poisonId = UUID()
+        let healthyId = UUID()
+        let remoteId = UUID()
+        let storage = FakeSyncStorage(pending: [
+            pendingSnapshot(key: "key-poison", recordId: poisonId),
+            pendingSnapshot(key: "key-healthy", recordId: healthyId),
+        ])
+        defer { SyncMockURLProtocol.handler = nil }
+        var pushCalls = 0
+
+        SyncMockURLProtocol.handler = { request in
+            let path = request.url?.path ?? ""
+            if path.hasSuffix("/sync/push") {
+                pushCalls += 1
+                let body: [String: Any] = [
+                    "results": [
+                        [
+                            "idempotencyKey": "key-poison",
+                            "resource": "sample_item",
+                            "recordId": poisonId.uuidString,
+                            "operation": "upsert",
+                            "status": "failed",
+                            "version": 0,
+                            "seq": NSNull(),
+                            "payload": NSNull(),
+                            "errorCode": "SYNC_IDEMPOTENCY_CONFLICT",
+                            "errorMessage": "Idempotency key already used for a different change",
+                        ],
+                        [
+                            "idempotencyKey": "key-healthy",
+                            "resource": "sample_item",
+                            "recordId": healthyId.uuidString,
+                            "operation": "upsert",
+                            "status": "applied",
+                            "version": 2,
+                            "seq": "8",
+                            "payload": ["title": "local"],
+                            "errorCode": NSNull(),
+                            "errorMessage": NSNull(),
+                        ],
+                    ],
+                ]
+                return (200, try JSONSerialization.data(withJSONObject: body))
+            }
+            if path.hasSuffix("/sync/changes") {
+                let body: [String: Any] = [
+                    "cursor": "9",
+                    "hasMore": false,
+                    "changes": [[
+                        "seq": "9",
+                        "resource": "sample_item",
+                        "recordId": remoteId.uuidString,
+                        "operation": "upsert",
+                        "version": 1,
+                        "payload": ["title": "remote"],
+                        "changedAt": "2026-12-25T00:00:00.000Z",
+                    ]],
+                ]
+                return (200, try JSONSerialization.data(withJSONObject: body))
+            }
+            XCTFail("Unexpected path: \(path)")
+            return (404, Data())
+        }
+
+        let engine = makeEngine(storage: storage)
+        let summary = try await engine.sync(tenantId: tenantId)
+
+        XCTAssertEqual(Set(storage.attemptedKeys), ["key-poison", "key-healthy"])
+        XCTAssertEqual(summary.applied, 1)
+        XCTAssertEqual(summary.failed, 1)
+        XCTAssertEqual(summary.conflicts, 0)
+        XCTAssertEqual(summary.pulled, 1)
+        XCTAssertEqual(storage.remoteChanges.map(\.recordId), [remoteId])
+        XCTAssertEqual(storage.failed.map(\.key), ["key-poison"])
+        XCTAssertTrue(storage.failed.first?.error.contains("SYNC_IDEMPOTENCY_CONFLICT") ?? false)
+        XCTAssertEqual(storage.pending.map(\.idempotencyKey), ["key-poison"])
+        XCTAssertGreaterThanOrEqual(storage.pending.first?.attempts ?? 0, SyncEngine.maxPushAttempts)
+
+        // The dead-lettered poison item stays parked and no longer blocks later passes.
+        let second = try await engine.sync(tenantId: tenantId)
+        XCTAssertEqual(pushCalls, 1)
+        XCTAssertEqual(second.deferred, 1)
+        XCTAssertEqual(second.failed, 0)
+        XCTAssertEqual(second.pushed, 0)
+    }
+
     func testConcurrentSyncCallsWaitInsteadOfSkipping() async throws {
         let recordId = UUID()
         let storage = FakeSyncStorage(pending: [pendingSnapshot(key: "key-1", recordId: recordId)])
@@ -323,6 +410,7 @@ private final class FakeSyncStorage: SyncLocalStoring, @unchecked Sendable {
     var applied: [AppliedMutation] = []
     var conflicts: [MutationConflict] = []
     var failed: [(key: String, error: String)] = []
+    var attemptedKeys: [String] = []
     var remoteChanges: [RemoteSyncChange] = []
     var cursors: [String: String] = [:]
     var policiesSeen: [String: ConflictPolicy] = [:]
@@ -353,8 +441,50 @@ private final class FakeSyncStorage: SyncLocalStoring, @unchecked Sendable {
         }
     }
 
-    func markMutationFailed(idempotencyKey: String, error: String) throws {
+    func markMutationAttempted(idempotencyKeys: [String]) throws {
+        attemptedKeys.append(contentsOf: idempotencyKeys)
+        pending = pending.map { item in
+            guard idempotencyKeys.contains(item.idempotencyKey) else { return item }
+            return PendingOperationSnapshot(
+                idempotencyKey: item.idempotencyKey,
+                resource: item.resource,
+                recordId: item.recordId,
+                operation: item.operation,
+                payload: item.payload,
+                baseVersion: item.baseVersion,
+                attempts: item.attempts,
+                lastError: item.lastError,
+                tenantId: item.tenantId,
+                lastAttemptAt: item.lastAttemptAt ?? Date()
+            )
+        }
+    }
+
+    func markMutationFailed(
+        idempotencyKey: String,
+        error: String,
+        deadLetterAttempts: Int?
+    ) throws {
         failed.append((idempotencyKey, error))
+        pending = pending.map { item in
+            guard item.idempotencyKey == idempotencyKey else { return item }
+            var attempts = item.attempts + 1
+            if let deadLetterAttempts {
+                attempts = max(attempts, deadLetterAttempts)
+            }
+            return PendingOperationSnapshot(
+                idempotencyKey: item.idempotencyKey,
+                resource: item.resource,
+                recordId: item.recordId,
+                operation: item.operation,
+                payload: item.payload,
+                baseVersion: item.baseVersion,
+                attempts: attempts,
+                lastError: error,
+                tenantId: item.tenantId,
+                lastAttemptAt: Date()
+            )
+        }
     }
 
     func applyRemoteChanges(

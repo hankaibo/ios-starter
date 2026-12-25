@@ -153,7 +153,7 @@ public final class LocalStore {
                 return $0.idempotencyKey < $1.idempotencyKey
             }
 
-        if let last = operations.last, last.attempts == 0 {
+        if let last = operations.last, last.attempts == 0, last.lastAttemptAt == nil {
             last.resource = Model.syncResource
             last.operation = operation
             last.payload = payload
@@ -260,12 +260,35 @@ public final class LocalStore {
         try save()
     }
 
-    public func markMutationFailed(idempotencyKey: String, error: String) throws {
+    public func markMutationAttempted(idempotencyKeys: [String]) throws {
+        guard !idempotencyKeys.isEmpty else { return }
+        let keys = Set(idempotencyKeys)
+        let operations = try context.fetch(FetchDescriptor<PendingOperation>())
+        var changed = false
+        for operation in operations where keys.contains(operation.idempotencyKey) {
+            if operation.lastAttemptAt == nil {
+                operation.lastAttemptAt = Date()
+                changed = true
+            }
+        }
+        if changed {
+            try save()
+        }
+    }
+
+    public func markMutationFailed(
+        idempotencyKey: String,
+        error: String,
+        deadLetterAttempts: Int?
+    ) throws {
         let operations = try context.fetch(FetchDescriptor<PendingOperation>())
         guard let operation = operations.first(where: { $0.idempotencyKey == idempotencyKey }) else {
             return
         }
         operation.attempts += 1
+        if let deadLetterAttempts {
+            operation.attempts = max(operation.attempts, deadLetterAttempts)
+        }
         operation.lastAttemptAt = Date()
         operation.lastError = String(error.prefix(500))
         try save()
@@ -401,7 +424,8 @@ public final class LocalStore {
         let operations = try context.fetch(FetchDescriptor<PendingOperation>())
         for operation in operations where operation.tenantId == tenantId && operation.attempts > 0 {
             operation.attempts = 0
-            operation.lastAttemptAt = nil
+            // Keep lastAttemptAt: once an operation has been sent its idempotency key must
+            // stay immutable, so enqueue() must never coalesce a new edit into it.
             operation.lastError = nil
         }
         try save()
