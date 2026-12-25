@@ -174,9 +174,19 @@ public final class LocalStore {
     }
 
     public func pendingOperations(tenantId: UUID?) throws -> [PendingOperationSnapshot] {
-        try context.fetch(FetchDescriptor<PendingOperation>())
-            .filter { $0.tenantId == tenantId }
-            .sorted { $0.createdAt < $1.createdAt }
+        let descriptor: FetchDescriptor<PendingOperation>
+        if let tenantId {
+            descriptor = FetchDescriptor<PendingOperation>(
+                predicate: #Predicate { $0.tenantId == tenantId },
+                sortBy: [SortDescriptor(\.createdAt)]
+            )
+        } else {
+            descriptor = FetchDescriptor<PendingOperation>(
+                predicate: #Predicate { $0.tenantId == nil },
+                sortBy: [SortDescriptor(\.createdAt)]
+            )
+        }
+        return try context.fetch(descriptor)
             .map { operation in
                 PendingOperationSnapshot(
                     idempotencyKey: operation.idempotencyKey,

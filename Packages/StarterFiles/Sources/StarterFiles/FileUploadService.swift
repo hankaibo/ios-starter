@@ -105,9 +105,19 @@ public final class FileUploadService {
     }
 
     public func records(tenantId: UUID?) throws -> [LocalFileRecord] {
-        try store.context.fetch(FetchDescriptor<LocalFileRecord>())
-            .filter { $0.tenantId == tenantId }
-            .sorted { $0.createdAt > $1.createdAt }
+        let descriptor: FetchDescriptor<LocalFileRecord>
+        if let tenantId {
+            descriptor = FetchDescriptor<LocalFileRecord>(
+                predicate: #Predicate { $0.tenantId == tenantId },
+                sortBy: [SortDescriptor(\.createdAt, order: .reverse)]
+            )
+        } else {
+            descriptor = FetchDescriptor<LocalFileRecord>(
+                predicate: #Predicate { $0.tenantId == nil },
+                sortBy: [SortDescriptor(\.createdAt, order: .reverse)]
+            )
+        }
+        return try store.context.fetch(descriptor)
     }
 
     /// Creates a fresh intent and uploads the whole file in one PUT. Retrying after any failure
