@@ -57,6 +57,8 @@ sources.each do |name|
 end
 app_group.new_reference('Info.plist')
 app_group.new_reference('DemoApp.entitlements')
+privacy_ref = app_group.new_reference('PrivacyInfo.xcprivacy')
+target.add_resources([privacy_ref])
 
 package_ref = Xcodeproj::Project::Object::XCLocalSwiftPackageReference.new(project, project.generate_uuid)
 package_ref.relative_path = '../..'

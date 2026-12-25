@@ -31,6 +31,12 @@
 	</dict>
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>用于选择照片演示本地文件、上传与 OCR 识别流程。</string>
+	<key>PRIVACY_POLICY_URL</key>
+	<string>https://example.com/ios-starter/privacy</string>
+	<key>SUPPORT_URL</key>
+	<string>https://example.com/ios-starter/support</string>
+	<key>TERMS_OF_USE_URL</key>
+	<string>https://www.apple.com/legal/internet-services/itunes/dev/stdeula/</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

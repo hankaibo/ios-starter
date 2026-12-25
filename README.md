@@ -21,12 +21,13 @@
 | 文件直传（单次 PUT，不支持断点续传）与本地缓存 | 文件用途、相册/相机业务交互 |
 | Vision OCR、AI 提取协议与 Schema 校验管线 | 业务提取端点（路径、请求体、响应） |
 | 账号数据导出、账号注销、通用 UI 组件 | 业务数据导出贡献者（后端已扩展） |
+| 法律链接配置、付费墙/账户页法律入口、订阅披露与隐私清单骨架 | 正式用户协议/隐私政策/支持页面与文本、隐私标签、ICP 备案、权限说明 |
 
 ## 模块
 
 | 模块 | 职责 |
 | --- | --- |
-| `StarterCore` | `APIClient`（Bearer + 401 单飞刷新重试）、`APIError`（对齐 NestJS 错误信封）、`JSONValue`、`APIRequest`、`KeychainStore`、`API_BASE_URL` 配置 |
+| `StarterCore` | `APIClient`（Bearer + 401 单飞刷新重试）、`APIError`（对齐 NestJS 错误信封）、`JSONValue`、`APIRequest`、`KeychainStore`、`StarterConfiguration`（含 `StarterLegalLinks`） |
 | `StarterData` | `SyncableModel`、`Repository`、`LocalStore`、SwiftData Schema V1、待同步队列、冲突记录、Guest → 租户一次性迁移、`deleteAllLocalData` |
 | `StarterSync` | `/sync/push`、`/sync/changes` Wire DTO、`SyncEngine`（单飞、push→pull、批量 100、游标分页） |
 | `StarterAuth` | Apple 登录、会话持久化、`AuthManager`、`AppleSignInCoordinator`、账号导出/注销 |
@@ -36,14 +37,14 @@
 | `StarterOCR` | Vision OCR（中英文、方向、行排序、归一化坐标）、图片预处理 |
 | `StarterAI` | `JSONSchema` 校验、`HTTPAIExtractionClient`（可注入 path/body/parser）、`AIExtractionSession` 状态机 |
 | `StarterWorkspace` | 租户列表、个人租户幂等开通、创建团队、成员列表、切换租户 |
-| `StarterUI` | `StarterSyncStatusView`、`StarterQuotaView`、`StarterAccountSummaryView`、`PaywallView` 等通用视图 |
+| `StarterUI` | `StarterSyncStatusView`、`StarterQuotaView`、`StarterAccountSummaryView`、`StarterLegalLinksView`、`PaywallView`（含订阅周期、自动续费说明与法律链接，缺隐私政策/用户协议链接时禁用购买） |
 
 ## 目录
 
 ```
 Package.swift                  # 11 个 library + 5 个 test target，iOS 26 / macOS 26
 Packages/<Module>/...          # SPM 模块源码
-Tests/...                      # 24 个 XCTest 单测
+Tests/...                      # 25 个 XCTest 单测
 Apps/DemoApp/                  # 可运行示例 App（Xcode 工程 + 源码 + 工程生成脚本）
 ```
 
@@ -57,7 +58,7 @@ cd ~/project/ios-starter
 # 编译 SPM 包（macOS 目标）
 swift build -Xswiftc -Xfrontend -Xswiftc -disable-sandbox
 
-# 运行全部单元测试（24 个）
+# 运行全部单元测试（25 个）
 swift test -Xswiftc -Xfrontend -Xswiftc -disable-sandbox
 
 # 编译 DemoApp（iOS Simulator；generic 目标不启动模拟器）
@@ -98,7 +99,7 @@ ruby Apps/DemoApp/generate_project.rb
 - **文件上传**：`工具` Tab → 选择照片保存到本地 → “上传到云端”走 upload intent → 单次 PUT → complete；失败保留本地文件并显示错误，重试重新创建 intent。**不支持断点续传/分片**；单文件上限 50 MiB，类型限 JPEG/PNG/WebP/HEIC。
 - **OCR + AI 提取**：`工具` Tab → 选择照片 → 本地 Vision OCR → `AIExtractionClient` → `JSONSchema` 校验 → 预览编辑 → 保存为本地条目。Demo 当前注入的是本地演示 extractor（`DemoLocalExtractionClient`），不调用真实 AI；接入真实业务时替换为 `HTTPAIExtractionClient`，指向自己后端的业务提取端点，由服务端负责提示词、Schema 和配额。
 - **租户切换与成员**：`账户` Tab 列出个人/团队租户，可切换、创建团队、刷新成员；成员邀请与员工账号留在业务 App（如 danna）。
-- **账号导出 / 注销**：`账户` Tab → 导出账号数据（生成 `account-export.json` 并 ShareLink）；注销调用 `DELETE /users/me`，成功后清空 Keychain、本地库与文件缓存。普通退出默认保留本地数据；另有显式的“退出登录并清除本地数据”。
+- **账号导出 / 注销**：`账户` Tab → 导出账号数据（生成 `account-export.json` 并 ShareLink）；注销会再次弹出 Sign in with Apple 验证以获取新的 `authorizationCode` 用于后端撤销 Apple token，并调用 `DELETE /users/me`，成功后清空 Keychain、本地库与文件缓存。普通退出默认保留本地数据；另有显式的“退出登录并清除本地数据”。如仍有有效订阅，需先在 App Store 订阅管理中取消。
 
 ## 对接的后端接口
 
@@ -120,7 +121,24 @@ Demo 直接对齐 `nest-svelte-starter` 现有通用接口：
 - **AI 提取**：`StarterAI` 提供协议、Schema 校验和会话状态机，不内置通用“客户端传任意 Schema”的端点；每个 App 后端提供自己的业务提取接口，客户端用 `HTTPAIExtractionClient` 注入 path/body/parser。
 - **同步模型**：业务模型实现 `SyncableModel`（`init()`、`syncResource`、`encodeSyncPayload`、`applySyncPayload`），并在 `onModuleInit` 等价时机通过 `Repository` / `LocalStore` 注册 resource；本地写入与 `PendingOperation` 在同一 `ModelContext` 保存。
 - **登录态与本地数据**：退出登录默认保留本地数据（仍可查看）；显式清除或注销账号才清空本地库与文件缓存。切换不同 Apple 账号时，旧租户的本地数据不会自动迁移到新账号。
-- **持久化配置**：`StarterConfiguration` 保存 API 地址、Keychain service 与 clientId；Demo 的 clientId 首次启动生成并写入 `UserDefaults`。
+- **持久化配置**：`StarterConfiguration` 保存 API 地址、Keychain service、clientId 与 `legalLinks`；Demo 的 clientId 首次启动生成并写入 `UserDefaults`。
+
+## 法律与合规骨架（App 自行填内容）
+
+脚手架只提供接入点和骨架，**不提供正式法律文本，也不替代法务意见**。具体协议内容、URL、隐私标签与备案由各业务 App 负责：
+
+| 项目 | 脚手架已提供 | 业务 App 必须补齐 |
+| --- | --- | --- |
+| 隐私政策 / 用户协议 / 支持链接 | `StarterConfiguration.legalLinks`（`privacyPolicyURL` / `termsOfUseURL` / `supportURL`）；Demo 从 `Info.plist` 的 `PRIVACY_POLICY_URL` / `TERMS_OF_USE_URL` / `SUPPORT_URL` 读取 | 正式的 HTTPS 页面与文本；App Store Connect 的隐私政策 URL 与 App 内链接一致 |
+| 付费墙披露 | `PaywallView` 展示商品名称、订阅周期、价格、自动续费/取消说明、恢复购买与条款/隐私链接；未同时配置隐私政策与用户协议链接时禁用购买并提示 | 按实际产品确认自动续费文案；自定义 EULA 或使用 Apple 标准 EULA |
+| 账户页法律入口 | `StarterLegalLinksView` 展示条款、隐私、支持链接 | 正式 App 必须配置正式链接；Demo 中橙色“未配置”提示仅用于开发期占位 |
+| 账号注销 | `AuthManager.deleteAccount(authorizationCode:)`；Demo 注销前重新走 SIWA 获取新的 `authorizationCode` | 后端配置 `APPLE_TEAM_ID` / `APPLE_KEY_ID` / `APPLE_PRIVATE_KEY` 才能撤销 Apple token；提示用户有效订阅需在 App Store 取消 |
+| 隐私清单 | `Apps/DemoApp/DemoApp/PrivacyInfo.xcprivacy` 已随 App 打包：`NSPrivacyTracking=false`、`UserDefaults` Required Reason `CA92.1` | 按各 App 实际采集数据补 `NSPrivacyCollectedDataTypes`；若新增 Required Reason API（文件时间戳、磁盘空间、系统启动时间、主动键盘等）补充声明；填写 App Store Connect 隐私问卷 |
+| 权限说明 | Demo `Info.plist` 的 `NSPhotoLibraryUsageDescription` 示例 | 相机、麦克风、通知、定位等实际使用权限的 purpose string |
+| 中国大陆合规 | 无 | ICP 备案、用户协议/隐私政策、敏感个人信息单独同意等按法务意见落地 |
+| 第三方 SDK | 无 | 若接入 SDK，确认其提供 `PrivacyInfo.xcprivacy` 并纳入 Xcode 隐私报告 |
+
+> Demo 的 `PRIVACY_POLICY_URL` 与 `SUPPORT_URL` 是 `example.com` 占位地址，`TERMS_OF_USE_URL` 默认指向 Apple 标准 EULA。这些仅用于演示骨架，**正式 App 必须替换为当前 App 自己的页面**。隐私清单当前只声明了脚手架代码中已确认的 `UserDefaults`（`CA92.1`）；随业务代码新增 API 或采集数据时需要同步更新。
 
 ## 当前限制
 
@@ -130,3 +148,4 @@ Demo 直接对齐 `nest-svelte-starter` 现有通用接口：
 - 冲突策略为 `.manual` 时只记录 `SyncConflictRecord`，Demo 未提供冲突解决 UI。
 - 租户侧 `/usage` 不返回完整 `PlanLimits`（如 storesMax/membersMax），客户端以 usage + FeatureCatalog 为主。
 - `Apps/DemoApp/Info.plist` 为本地 HTTP 联调打开了 ATS 例外；生产 App 必须改为 HTTPS 并移除。
+- Demo 的法律链接为占位 URL，隐私清单仅为骨架；正式 App 必须替换链接与法律文本、补全隐私清单与 App Store 隐私问卷，并自行完成 ICP 备案等合规事项。

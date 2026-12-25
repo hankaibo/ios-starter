@@ -1,4 +1,5 @@
 import Foundation
+import StarterCore
 import StarterEntitlements
 import StarterSync
 import SwiftUI
@@ -151,23 +152,39 @@ public struct PaywallProduct: Identifiable, Sendable, Equatable {
     public var subtitle: String
     public var price: String
     public var plan: String
+    /// Localized subscription period, e.g. `1 个月` / `1 年`. Apps should populate it from StoreKit.
+    public var duration: String?
 
-    public init(id: String, title: String, subtitle: String, price: String, plan: String) {
+    public init(
+        id: String,
+        title: String,
+        subtitle: String,
+        price: String,
+        plan: String,
+        duration: String? = nil
+    ) {
         self.id = id
         self.title = title
         self.subtitle = subtitle
         self.price = price
         self.plan = plan
+        self.duration = duration
     }
 }
 
-/// Generic paywall: the app supplies StoreKit-backed product rows and purchase/restore actions.
+/// Generic paywall: the app supplies StoreKit-backed product rows, purchase/restore actions and
+/// its own privacy policy / Terms of Use (EULA) URLs. Purchase stays disabled until both legal
+/// links are configured, because auto-renewable subscriptions must expose them in the app.
 public struct PaywallView: View {
+    public static let defaultRenewalNotice = "订阅将通过你的 Apple ID 自动续订，除非在当前订阅期结束前至少 24 小时取消。购买后可在 App Store 账户设置中管理或取消订阅。订阅名称、时长与价格以本页商品展示为准。"
+
     public var title: String
     public var subtitle: String
     public var currentPlan: String
     public var products: [PaywallProduct]
     public var isPurchasing: Bool
+    public var legalLinks: StarterLegalLinks
+    public var renewalNotice: String
     public var onPurchase: @MainActor (String) async throws -> Void
     public var onRestore: @MainActor () async throws -> String?
     public var onRefresh: (() -> Void)?
@@ -181,6 +198,8 @@ public struct PaywallView: View {
         currentPlan: String,
         products: [PaywallProduct],
         isPurchasing: Bool,
+        legalLinks: StarterLegalLinks = StarterLegalLinks(),
+        renewalNotice: String = PaywallView.defaultRenewalNotice,
         onPurchase: @escaping @MainActor (String) async throws -> Void,
         onRestore: @escaping @MainActor () async throws -> String?,
         onRefresh: (() -> Void)? = nil
@@ -190,6 +209,8 @@ public struct PaywallView: View {
         self.currentPlan = currentPlan
         self.products = products
         self.isPurchasing = isPurchasing
+        self.legalLinks = legalLinks
+        self.renewalNotice = renewalNotice
         self.onPurchase = onPurchase
         self.onRestore = onRestore
         self.onRefresh = onRefresh
@@ -224,14 +245,41 @@ public struct PaywallView: View {
                                 VStack(alignment: .leading, spacing: 3) {
                                     Text(product.title).font(.headline)
                                     Text(product.subtitle).font(.caption).foregroundStyle(.secondary)
+                                    if let duration = product.duration, !duration.isEmpty {
+                                        Text("订阅周期：\(duration)")
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    }
                                 }
                                 Spacer()
                                 Text(product.price).font(.subheadline.monospacedDigit())
                             }
                         }
-                        .disabled(isPurchasing || isRestoring)
+                        .disabled(isPurchasing || isRestoring || !legalLinks.hasSubscriptionDisclosureLinks)
                     }
                 }
+            }
+
+            Section {
+                Text(renewalNotice)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                if let termsURL = legalLinks.termsOfUseURL {
+                    Link("用户协议（Terms of Use / EULA）", destination: termsURL)
+                }
+                if let privacyURL = legalLinks.privacyPolicyURL {
+                    Link("隐私政策", destination: privacyURL)
+                }
+                if let supportURL = legalLinks.supportURL {
+                    Link("帮助与支持", destination: supportURL)
+                }
+                if !legalLinks.hasSubscriptionDisclosureLinks {
+                    Text("当前 App 尚未配置隐私政策与用户协议链接，购买已暂时禁用。请在 StarterConfiguration.legalLinks 中填入正式 URL。")
+                        .font(.footnote)
+                        .foregroundStyle(.orange)
+                }
+            } header: {
+                Text("订阅说明与条款")
             }
 
             Section {
@@ -262,6 +310,10 @@ public struct PaywallView: View {
     @MainActor
     private func purchase(_ product: PaywallProduct) async {
         message = nil
+        guard legalLinks.hasSubscriptionDisclosureLinks else {
+            message = "缺少隐私政策或用户协议链接，无法发起购买。"
+            return
+        }
         do {
             try await onPurchase(product.id)
             message = "购买成功，已同步到当前租户。"
@@ -282,6 +334,40 @@ public struct PaywallView: View {
             onRefresh?()
         } catch {
             message = error.localizedDescription
+        }
+    }
+}
+
+/// Account/settings section exposing app-owned legal and support links.
+public struct StarterLegalLinksView: View {
+    public var links: StarterLegalLinks
+    public var title: String
+
+    public init(links: StarterLegalLinks, title: String = "法律与支持") {
+        self.links = links
+        self.title = title
+    }
+
+    public var body: some View {
+        Section(title) {
+            if let termsURL = links.termsOfUseURL {
+                Link("用户协议（Terms of Use / EULA）", destination: termsURL)
+            }
+            if let privacyURL = links.privacyPolicyURL {
+                Link("隐私政策", destination: privacyURL)
+            }
+            if let supportURL = links.supportURL {
+                Link("帮助与支持", destination: supportURL)
+            }
+            if links.privacyPolicyURL == nil {
+                Text("隐私政策链接尚未配置，请在 StarterConfiguration.legalLinks 中填入当前 App 的正式 URL。")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            } else if links.termsOfUseURL == nil && links.supportURL == nil {
+                Text("用户协议与支持链接如业务需要，可由当前 App 在 StarterConfiguration.legalLinks 中补充。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
         }
     }
 }

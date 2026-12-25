@@ -55,7 +55,8 @@ final class DemoAppModel {
         let configuration = StarterConfiguration(
             apiBaseURL: baseURL,
             keychainService: "com.ios-starter.demo",
-            clientID: clientID
+            clientID: clientID,
+            legalLinks: Self.resolveLegalLinks()
         )
         self.configuration = configuration
 
@@ -224,10 +225,15 @@ final class DemoAppModel {
 
     func deleteAccount() async {
         do {
-            try await auth.deleteAccount(authorizationCode: nil) { [weak self] in
+            // Re-authorize Sign in with Apple to obtain a fresh authorization code so the backend
+            // can exchange and revoke the Apple token (App Store Guideline 5.1.1(v)).
+            let credential = try await appleSignIn.signIn()
+            try await auth.deleteAccount(authorizationCode: credential.authorizationCode) { [weak self] in
                 try self?.wipeLocalData()
             }
             statusMessage = "账号已注销，本地数据已清空。"
+        } catch AppleSignInError.cancelled {
+            statusMessage = "已取消注销。"
         } catch {
             statusMessage = "注销失败：\(error.localizedDescription)"
         }
@@ -493,6 +499,24 @@ final class DemoAppModel {
         let raw = Bundle.main.object(forInfoDictionaryKey: "API_BASE_URL") as? String
             ?? "http://localhost:3000/api/v1"
         return URL(string: raw) ?? URL(string: "http://localhost:3000/api/v1")!
+    }
+
+    /// Demo uses placeholder legal URLs from Info.plist; each shipping app must replace them
+    /// with its own privacy policy / Terms of Use (EULA) / support pages.
+    private static func resolveLegalLinks() -> StarterLegalLinks {
+        func url(_ key: String) -> URL? {
+            guard let raw = Bundle.main.object(forInfoDictionaryKey: key) as? String,
+                  let url = URL(string: raw),
+                  let scheme = url.scheme?.lowercased(),
+                  scheme == "http" || scheme == "https"
+            else { return nil }
+            return url
+        }
+        return StarterLegalLinks(
+            privacyPolicyURL: url("PRIVACY_POLICY_URL"),
+            termsOfUseURL: url("TERMS_OF_USE_URL"),
+            supportURL: url("SUPPORT_URL")
+        )
     }
 
     private static func resolveClientID() -> String {

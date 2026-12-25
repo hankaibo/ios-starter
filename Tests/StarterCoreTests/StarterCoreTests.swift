@@ -52,6 +52,29 @@ final class StarterCoreTests: XCTestCase {
         XCTAssertEqual(APIError.validation(message: "Validation failed", errors: ["name": "Required"]).errorDescription, "Validation failed")
     }
 
+    func testStarterLegalLinksRequirePrivacyAndTermsForSubscriptions() throws {
+        let empty = StarterConfiguration(apiBaseURL: URL(string: "https://example.test/api/v1")!)
+        XCTAssertEqual(empty.legalLinks, StarterLegalLinks())
+        XCTAssertFalse(empty.legalLinks.hasSubscriptionDisclosureLinks)
+        XCTAssertEqual(empty.legalLinks.missingSubscriptionLinks, ["privacyPolicyURL", "termsOfUseURL"])
+
+        let privacyOnly = StarterLegalLinks(privacyPolicyURL: URL(string: "https://app.test/privacy")!)
+        XCTAssertFalse(privacyOnly.hasSubscriptionDisclosureLinks)
+        XCTAssertEqual(privacyOnly.missingSubscriptionLinks, ["termsOfUseURL"])
+
+        let complete = StarterLegalLinks(
+            privacyPolicyURL: URL(string: "https://app.test/privacy")!,
+            termsOfUseURL: URL(string: "https://app.test/terms")!,
+            supportURL: URL(string: "https://app.test/support")!
+        )
+        XCTAssertTrue(complete.hasSubscriptionDisclosureLinks)
+        XCTAssertEqual(complete.missingSubscriptionLinks, [])
+        XCTAssertEqual(
+            StarterConfiguration(apiBaseURL: URL(string: "https://example.test/api/v1")!, legalLinks: complete).legalLinks,
+            complete
+        )
+    }
+
     func testInMemorySecureStoreRoundTrip() throws {
         let store = InMemorySecureStore()
         let value = Data("value".utf8)

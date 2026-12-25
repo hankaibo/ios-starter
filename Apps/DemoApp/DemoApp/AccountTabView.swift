@@ -1,3 +1,4 @@
+import StoreKit
 import StarterBilling
 import StarterEntitlements
 import StarterUI
@@ -155,6 +156,8 @@ struct AccountTabView: View {
                     }
                 }
 
+                StarterLegalLinksView(links: model.configuration.legalLinks)
+
                 Section("账号数据与诊断") {
                     Button {
                         Task { await model.exportAccount() }
@@ -205,7 +208,7 @@ struct AccountTabView: View {
                 }
                 Button("取消", role: .cancel) {}
             } message: {
-                Text("将调用 DELETE /users/me，删除后端数据、个人租户以及本机 Keychain、本地库和文件缓存。无法恢复。")
+                Text("将再次通过 Apple 验证以撤销 Sign in with Apple 授权，并调用 DELETE /users/me 删除后端数据、个人租户以及本机 Keychain、本地库和文件缓存。无法恢复。如仍有有效订阅，请先在 App Store 订阅管理中取消，否则会自动续费。")
             }
             .alert("退出并清除本地数据？", isPresented: $showSignOutClearConfirm) {
                 Button("退出并清除", role: .destructive) {
@@ -231,6 +234,7 @@ private struct PaywallSheetView: View {
                 currentPlan: model.currentPlan,
                 products: productRows,
                 isPurchasing: model.billing.isPurchasing,
+                legalLinks: model.configuration.legalLinks,
                 onPurchase: { productId in
                     try await model.purchase(productId: productId)
                 },
@@ -262,8 +266,19 @@ private struct PaywallSheetView: View {
                 title: product.displayName,
                 subtitle: "\(model.billing.plan(for: product.id) ?? "pro") · \(product.description.prefix(48))",
                 price: product.displayPrice,
-                plan: model.billing.plan(for: product.id) ?? "pro"
+                plan: model.billing.plan(for: product.id) ?? "pro",
+                duration: product.subscription.map { periodText($0.subscriptionPeriod) }
             )
+        }
+    }
+
+    private func periodText(_ period: Product.SubscriptionPeriod) -> String {
+        switch period.unit {
+        case .day: return "\(period.value) 天"
+        case .week: return "\(period.value) 周"
+        case .month: return "\(period.value) 个月"
+        case .year: return "\(period.value) 年"
+        @unknown default: return "\(period.value) 期"
         }
     }
 }
