@@ -1,4 +1,5 @@
 import Foundation
+import OSLog
 import StarterCore
 import StarterData
 
@@ -20,6 +21,9 @@ public protocol SyncLocalStoring: AnyObject, Sendable {
     ) throws -> Int
     @MainActor func cursor(scope: String) throws -> String
     @MainActor func setCursor(_ cursor: String, scope: String) throws
+    /// Resources this build understands; used to filter pulls so unknown server resources
+    /// never stall an older client.
+    @MainActor func registeredResources() -> [String]
 }
 
 extension LocalStore: SyncLocalStoring {}
@@ -34,19 +38,40 @@ public enum SyncEngineError: Error, LocalizedError, Sendable {
     }
 }
 
-/// Serialized push-then-pull engine. One run at a time; concurrent callers wait for the
-/// in-flight run and then execute their own run so new mutations are not dropped.
+/// Serialized push-then-pull engine.
+///
+/// - One pass runs at a time. Concurrent callers are coalesced: callers with the same
+///   tenant/resource filter share a single trailing pass instead of running N full rounds.
+/// - Waiting is cancellation-aware; a cancelled caller leaves the queue without running.
+/// - Failed operations back off exponentially and stop at `maxPushAttempts` until
+///   `LocalStore.retryFailedOperations` resets them.
 public actor SyncEngine {
     public static let maxPushBatch = 100
     public static let pullPageSize = 200
+    public static let maxPushAttempts = 5
+
+    private struct QueuedRequest {
+        let id: UUID
+        let tenantId: UUID
+        let resources: [String]?
+        let force: Bool
+        let continuation: CheckedContinuation<SyncRunSummary, Error>
+    }
+
+    private struct Job {
+        let tenantId: UUID
+        let resources: [String]?
+        let force: Bool
+        let continuation: CheckedContinuation<SyncRunSummary, Error>?
+    }
 
     private let api: SyncAPI
     private let storage: any SyncLocalStoring
     private let clientId: String?
     private let policies: [String: ConflictPolicy]
     private let maxPullPages: Int
-    private var syncing = false
-    private var waiters: [CheckedContinuation<Void, Never>] = []
+    private var running = false
+    private var queue: [QueuedRequest] = []
 
     public init(
         api: SyncAPI,
@@ -62,38 +87,169 @@ public actor SyncEngine {
         self.maxPullPages = maxPullPages
     }
 
-    public var isSyncing: Bool { syncing }
+    public var isSyncing: Bool { running }
 
+    /// Runs a push-pull pass. Cancelling the calling task while queued removes it from the
+    /// queue with `CancellationError`. `force` ignores backoff/dead-letter limits.
     @discardableResult
-    public func sync(tenantId: UUID, resources: [String]? = nil) async throws -> SyncRunSummary {
-        while syncing {
-            await withCheckedContinuation { continuation in
-                waiters.append(continuation)
-            }
+    public func sync(
+        tenantId: UUID,
+        resources: [String]? = nil,
+        force: Bool = false
+    ) async throws -> SyncRunSummary {
+        try Task.checkCancellation()
+        if running {
+            let summary = try await enqueue(tenantId: tenantId, resources: resources, force: force)
+            try Task.checkCancellation()
+            return summary
         }
-        syncing = true
-        defer {
-            syncing = false
-            let pendingWaiters = waiters
-            waiters.removeAll()
-            for waiter in pendingWaiters {
-                waiter.resume()
+        running = true
+        defer { running = false }
+
+        var ownResult: Result<SyncRunSummary, Error>?
+        var job = Job(tenantId: tenantId, resources: resources, force: force, continuation: nil)
+
+        while true {
+            let result: Result<SyncRunSummary, Error>
+            do {
+                result = .success(try await runPass(tenantId: job.tenantId, resources: job.resources, force: job.force))
+            } catch {
+                result = .failure(error)
             }
+
+            if let continuation = job.continuation {
+                Self.deliver(continuation, result)
+            } else {
+                ownResult = result
+            }
+
+            let matching = queue.filter {
+                $0.tenantId == job.tenantId && $0.resources == job.resources && $0.force == job.force
+            }
+            if !matching.isEmpty {
+                let ids = Set(matching.map(\.id))
+                queue.removeAll { ids.contains($0.id) }
+                for request in matching {
+                    Self.deliver(request.continuation, result)
+                }
+            }
+
+            guard let next = queue.first else { break }
+            queue.removeFirst()
+            job = Job(
+                tenantId: next.tenantId,
+                resources: next.resources,
+                force: next.force,
+                continuation: next.continuation
+            )
         }
 
+        guard let ownResult else { throw CancellationError() }
+        return try ownResult.get()
+    }
+
+    /// Convenience helper used by foreground/network triggers to coalesce scheduled runs.
+    public func syncIfIdle(
+        tenantId: UUID,
+        resources: [String]? = nil,
+        force: Bool = false
+    ) async throws -> SyncRunSummary {
+        try await sync(tenantId: tenantId, resources: resources, force: force)
+    }
+
+    // MARK: - Queue
+
+    private func enqueue(
+        tenantId: UUID,
+        resources: [String]?,
+        force: Bool
+    ) async throws -> SyncRunSummary {
+        try Task.checkCancellation()
+        let id = UUID()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                if Task.isCancelled {
+                    continuation.resume(throwing: CancellationError())
+                } else {
+                    queue.append(
+                        QueuedRequest(
+                            id: id,
+                            tenantId: tenantId,
+                            resources: resources,
+                            force: force,
+                            continuation: continuation
+                        )
+                    )
+                }
+            }
+        } onCancel: {
+            Task { await self.cancelQueued(id) }
+        }
+    }
+
+    private func cancelQueued(_ id: UUID) {
+        guard let index = queue.firstIndex(where: { $0.id == id }) else { return }
+        let request = queue.remove(at: index)
+        request.continuation.resume(throwing: CancellationError())
+    }
+
+    private static func deliver(
+        _ continuation: CheckedContinuation<SyncRunSummary, Error>,
+        _ result: Result<SyncRunSummary, Error>
+    ) {
+        switch result {
+        case .success(let summary):
+            continuation.resume(returning: summary)
+        case .failure(let error):
+            continuation.resume(throwing: error)
+        }
+    }
+
+    // MARK: - One pass
+
+    private func runPass(
+        tenantId: UUID,
+        resources: [String]?,
+        force: Bool
+    ) async throws -> SyncRunSummary {
         var summary = SyncRunSummary()
-        // A filtered pull must not advance the cursor used by full pulls, otherwise
-        // changes for excluded resources would be skipped permanently.
-        let filterScope: String
+
+        // Explicit filters win; otherwise pull only the resources this build registered,
+        // so newly introduced server resources cannot stall an older client.
+        let effectiveResources: [String]?
         if let resources, !resources.isEmpty {
-            filterScope = "#resources=" + resources.sorted().joined(separator: ",")
+            effectiveResources = resources
+        } else {
+            let registered = await storage.registeredResources()
+            effectiveResources = registered.isEmpty ? nil : registered
+        }
+        let filterScope: String
+        if let effectiveResources {
+            filterScope = "#resources=" + effectiveResources.sorted().joined(separator: ",")
         } else {
             filterScope = ""
         }
         let scope = "tenant-\(tenantId.uuidString.lowercased())\(filterScope)"
 
-        let pending = try await storage.pendingOperations(tenantId: tenantId)
-        let batches = pending.chunked(into: Self.maxPushBatch)
+        let now = Date()
+        let allPending = try await storage.pendingOperations(tenantId: tenantId)
+        var eligible: [PendingOperationSnapshot] = []
+        for item in allPending {
+            if !force {
+                if item.attempts >= Self.maxPushAttempts {
+                    summary.deferred += 1
+                    continue
+                }
+                if item.attempts > 0, let lastAttemptAt = item.lastAttemptAt,
+                   now.timeIntervalSince(lastAttemptAt) < Self.backoffDelay(attempts: item.attempts) {
+                    summary.deferred += 1
+                    continue
+                }
+            }
+            eligible.append(item)
+        }
+
+        let batches = eligible.chunked(into: Self.maxPushBatch)
         for batch in batches {
             let changes = batch.map { item in
                 SyncPushChange(
@@ -121,8 +277,6 @@ public actor SyncEngine {
 
             let returnedKeys = Set(response.results.map(\.idempotencyKey))
             for item in batch where !returnedKeys.contains(item.idempotencyKey) {
-                // Keep the operation queued (and visible in lastError) instead of silently
-                // assuming it was handled.
                 try? await storage.markMutationFailed(
                     idempotencyKey: item.idempotencyKey,
                     error: "Server push response did not include this change."
@@ -159,7 +313,7 @@ public actor SyncEngine {
         }
 
         let cursor = try await storage.cursor(scope: scope)
-        guard let _ = Int64(cursor), Int64(cursor)! >= 0 else {
+        guard let parsedCursor = Int64(cursor), parsedCursor >= 0 else {
             throw SyncEngineError.invalidCursor(cursor)
         }
         var currentCursor = cursor
@@ -169,17 +323,23 @@ public actor SyncEngine {
                 tenantId: tenantId,
                 since: currentCursor,
                 limit: Self.pullPageSize,
-                resources: resources
+                resources: effectiveResources
             )
             let changes = page.changes.map { change in
-                RemoteSyncChange(
+                let changedAt = ISO8601Date.parse(change.changedAt)
+                if changedAt == nil {
+                    StarterLog.logger("StarterSync").warning(
+                        "Unparseable sync changedAt=\(change.changedAt, privacy: .public) seq=\(change.seq, privacy: .public)"
+                    )
+                }
+                return RemoteSyncChange(
                     seq: change.seq,
                     resource: change.resource,
                     recordId: change.recordId,
                     operation: change.operation,
                     version: change.version,
                     payload: change.payload,
-                    changedAt: Self.parseDate(change.changedAt)
+                    changedAt: changedAt
                 )
             }
             let applied = try await storage.applyRemoteChanges(
@@ -199,13 +359,8 @@ public actor SyncEngine {
         return summary
     }
 
-    /// Convenience helper used by foreground/network triggers to coalesce scheduled runs.
-    public func syncIfIdle(tenantId: UUID, resources: [String]? = nil) async throws -> SyncRunSummary {
-        try await sync(tenantId: tenantId, resources: resources)
-    }
-
-    private static func parseDate(_ string: String) -> Date {
-        ISO8601Date.parse(string) ?? Date()
+    static func backoffDelay(attempts: Int) -> TimeInterval {
+        min(300, pow(2, Double(min(max(attempts, 1), 8))))
     }
 }
 

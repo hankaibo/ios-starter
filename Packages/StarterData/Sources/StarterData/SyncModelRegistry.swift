@@ -9,6 +9,7 @@ final class SyncModelRegistry {
         let applyRemote: @MainActor (LocalStore, RemoteSyncChange, UUID, ConflictPolicy) throws -> Void
         let applyApplied: @MainActor (LocalStore, AppliedMutation, UUID) throws -> Void
         let applyConflict: @MainActor (LocalStore, MutationConflict, PendingOperation, UUID, ConflictPolicy) throws -> Void
+        let resolve: @MainActor (LocalStore, SyncConflictRecord, ConflictResolution, UUID) throws -> Void
         let reassignGuest: @MainActor (ModelContext, UUID) throws -> Void
         let deleteAll: @MainActor (ModelContext) throws -> Void
     }
@@ -33,6 +34,15 @@ final class SyncModelRegistry {
                     policy: policy
                 )
             },
+            resolve: { store, conflict, resolution, tenantId in
+                try Self.resolve(
+                    Model.self,
+                    store: store,
+                    conflict: conflict,
+                    resolution: resolution,
+                    tenantId: tenantId
+                )
+            },
             reassignGuest: { context, tenantId in
                 try Self.reassignGuest(Model.self, context: context, tenantId: tenantId)
             },
@@ -51,6 +61,10 @@ final class SyncModelRegistry {
 
     func allHandlers() -> [Handler] {
         Array(handlers.values)
+    }
+
+    func resources() -> [String] {
+        handlers.keys.sorted()
     }
 
     // MARK: - Generic model helpers
@@ -80,6 +94,20 @@ final class SyncModelRegistry {
             if let serverVersion = model.serverVersion, change.version <= serverVersion {
                 return
             }
+            // A parked manual conflict owns the row until the user resolves it. Newer remote
+            // changes refresh the conflict snapshot instead of overwriting local fields.
+            if model.syncState == .conflict {
+                store.recordConflict(
+                    resource: change.resource,
+                    recordId: change.recordId,
+                    tenantId: tenantId,
+                    localPayload: try? model.encodeSyncPayload(),
+                    remotePayload: change.payload,
+                    remoteOperation: change.operation,
+                    remoteVersion: change.version
+                )
+                return
+            }
             let pending = store.hasPendingOperation(recordId: change.recordId, tenantId: tenantId)
             if pending {
                 // Echo of this device's own change: local metadata already reflects the version.
@@ -100,6 +128,7 @@ final class SyncModelRegistry {
                         tenantId: tenantId,
                         localPayload: try? model.encodeSyncPayload(),
                         remotePayload: change.payload,
+                        remoteOperation: change.operation,
                         remoteVersion: change.version
                     )
                     return
@@ -260,6 +289,7 @@ final class SyncModelRegistry {
                 tenantId: tenantId,
                 localPayload: localPayload,
                 remotePayload: conflict.payload,
+                remoteOperation: conflict.operation,
                 remoteVersion: conflict.version
             )
 
@@ -297,6 +327,59 @@ final class SyncModelRegistry {
                 payload: merged,
                 baseVersion: conflict.version
             )
+        }
+    }
+
+    private static func resolve<Model: SyncableModel>(
+        _ type: Model.Type,
+        store: LocalStore,
+        conflict: SyncConflictRecord,
+        resolution: ConflictResolution,
+        tenantId: UUID
+    ) throws {
+        let model = try find(Model.self, recordId: conflict.recordId, tenantId: tenantId, context: store.context)
+
+        switch resolution {
+        case .keepLocal:
+            guard let model else { return }
+            store.removePendingOperations(recordId: conflict.recordId, tenantId: tenantId)
+            model.serverVersion = conflict.remoteVersion
+            if model.deletedAt != nil {
+                model.syncState = .pendingDelete
+                try store.enqueueForRemoteMerge(
+                    model: model,
+                    tenantId: tenantId,
+                    operation: .delete,
+                    payload: nil,
+                    baseVersion: conflict.remoteVersion
+                )
+            } else {
+                model.syncState = .pendingUpsert
+                try store.enqueueForRemoteMerge(
+                    model: model,
+                    tenantId: tenantId,
+                    operation: .upsert,
+                    payload: try model.encodeSyncPayload(),
+                    baseVersion: conflict.remoteVersion
+                )
+            }
+
+        case .acceptRemote:
+            guard let model else { return }
+            store.removePendingOperations(recordId: conflict.recordId, tenantId: tenantId)
+            switch conflict.remoteOperation {
+            case .delete:
+                store.context.delete(model)
+            case .upsert:
+                if let payload = conflict.remotePayload {
+                    try model.applySyncPayload(payload)
+                }
+                model.tenantId = tenantId
+                model.serverVersion = conflict.remoteVersion
+                model.syncState = .synced
+                model.deletedAt = nil
+                model.lastSyncedAt = Date()
+            }
         }
     }
 

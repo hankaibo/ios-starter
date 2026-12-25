@@ -1,4 +1,5 @@
 import Foundation
+import OSLog
 import StarterCore
 import SwiftData
 
@@ -9,6 +10,7 @@ import SwiftData
 public enum LocalStoreError: Error, LocalizedError, Sendable {
     case tenantMismatch(recordId: UUID)
     case unregisteredResource(String)
+    case conflictNotFound(UUID)
 
     public var errorDescription: String? {
         switch self {
@@ -16,6 +18,8 @@ public enum LocalStoreError: Error, LocalizedError, Sendable {
             return "Record \(recordId.uuidString) does not belong to the selected workspace."
         case .unregisteredResource(let resource):
             return "Sync resource \"\(resource)\" is not registered. Register its SyncableModel before syncing."
+        case .conflictNotFound(let id):
+            return "Open conflict \(id.uuidString) was not found for this workspace."
         }
     }
 }
@@ -25,6 +29,7 @@ public final class LocalStore {
     public let container: ModelContainer
     public let context: ModelContext
     private let registry = SyncModelRegistry()
+    private let log = StarterLog.logger("StarterData")
 
     public init(container: ModelContainer) {
         self.container = container
@@ -182,7 +187,8 @@ public final class LocalStore {
                     baseVersion: operation.baseVersion,
                     attempts: operation.attempts,
                     lastError: operation.lastError,
-                    tenantId: operation.tenantId
+                    tenantId: operation.tenantId,
+                    lastAttemptAt: operation.lastAttemptAt
                 )
             }
     }
@@ -211,6 +217,9 @@ public final class LocalStore {
     public func markMutationApplied(_ applied: AppliedMutation, tenantId: UUID) throws {
         let operations = try context.fetch(FetchDescriptor<PendingOperation>())
         guard let operation = operations.first(where: { $0.idempotencyKey == applied.idempotencyKey }) else {
+            log.warning(
+                "Push result applied for unknown idempotencyKey=\(applied.idempotencyKey, privacy: .public) record=\(applied.recordId.uuidString, privacy: .public); operation already resolved locally"
+            )
             return
         }
         let resource = operation.resource
@@ -247,6 +256,7 @@ public final class LocalStore {
             return
         }
         operation.attempts += 1
+        operation.lastAttemptAt = Date()
         operation.lastError = String(error.prefix(500))
         try save()
     }
@@ -264,9 +274,13 @@ public final class LocalStore {
         var appliedCount = 0
         for change in changes {
             guard let handler = registry.handler(for: change.resource) else {
-                // Never swallow changes for an unknown resource: abort so the caller does not
-                // advance the pull cursor past data the app cannot apply.
-                throw LocalStoreError.unregisteredResource(change.resource)
+                // An older client cannot apply a resource it does not know; skip it so the
+                // rest of the stream keeps flowing. The engine pulls with its registered
+                // resource filter, so a newer build gets a fresh cursor and replays history.
+                log.warning(
+                    "Skipped sync change for unregistered resource=\(change.resource, privacy: .public) seq=\(change.seq, privacy: .public)"
+                )
+                continue
             }
             let policy = policies[change.resource] ?? .manual
             try handler.applyRemote(self, change, tenantId, policy)
@@ -318,15 +332,24 @@ public final class LocalStore {
         tenantId: UUID?,
         localPayload: JSONValue?,
         remotePayload: JSONValue?,
+        remoteOperation: SyncOperation = .upsert,
         remoteVersion: Int
     ) {
         let conflicts = (try? context.fetch(FetchDescriptor<SyncConflictRecord>())) ?? []
-        if conflicts.contains(where: {
+        if let existing = conflicts.first(where: {
             $0.resource == resource
                 && $0.recordId == recordId
                 && $0.tenantId == tenantId
                 && $0.resolvedAt == nil
         }) {
+            // A newer remote change for a still-open conflict refreshes the remote side
+            // instead of silently leaving a stale snapshot behind.
+            existing.remotePayloadData = try? remotePayload?.encodedData()
+            existing.remoteVersion = remoteVersion
+            existing.remoteOperation = remoteOperation
+            if let localPayload, existing.localPayloadData == nil {
+                existing.localPayloadData = try? localPayload.encodedData()
+            }
             return
         }
         context.insert(
@@ -336,9 +359,46 @@ public final class LocalStore {
                 tenantId: tenantId,
                 localPayload: localPayload,
                 remotePayload: remotePayload,
+                remoteOperation: remoteOperation,
                 remoteVersion: remoteVersion
             )
         )
+    }
+
+    /// Resolves an open manual conflict either by rebasing the local payload onto the
+    /// remote version (keepLocal) or by applying the remote snapshot (acceptRemote).
+    public func resolveConflict(
+        conflictId: UUID,
+        tenantId: UUID,
+        resolution: ConflictResolution
+    ) throws {
+        let records = try context.fetch(FetchDescriptor<SyncConflictRecord>())
+        guard let record = records.first(where: {
+            $0.id == conflictId && $0.tenantId == tenantId && $0.resolvedAt == nil
+        }) else {
+            throw LocalStoreError.conflictNotFound(conflictId)
+        }
+        guard let handler = registry.handler(for: record.resource) else {
+            throw LocalStoreError.unregisteredResource(record.resource)
+        }
+        try handler.resolve(self, record, resolution, tenantId)
+        record.resolvedAt = Date()
+        try save()
+    }
+
+    /// Clears retry state so failed operations can be pushed again (manual "retry failed").
+    public func retryFailedOperations(tenantId: UUID) throws {
+        let operations = try context.fetch(FetchDescriptor<PendingOperation>())
+        for operation in operations where operation.tenantId == tenantId && operation.attempts > 0 {
+            operation.attempts = 0
+            operation.lastAttemptAt = nil
+            operation.lastError = nil
+        }
+        try save()
+    }
+
+    public func registeredResources() -> [String] {
+        registry.resources()
     }
 
     // MARK: - Workspace / guest migration

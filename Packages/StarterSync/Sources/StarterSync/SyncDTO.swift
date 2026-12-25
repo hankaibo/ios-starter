@@ -74,12 +74,15 @@ public struct SyncChangeList: Codable, Sendable {
 }
 
 public struct SyncRunSummary: Sendable, Equatable {
+    /// Retained for source compatibility; concurrent callers now coalesce instead of skipping.
     public var skipped: Bool
     public var pushed: Int
     public var applied: Int
     public var conflicts: Int
     public var pulled: Int
     public var cursor: String
+    /// Pending operations not pushed this run because of retry backoff or dead-letter cap.
+    public var deferred: Int
 
     public init(
         skipped: Bool = false,
@@ -87,7 +90,8 @@ public struct SyncRunSummary: Sendable, Equatable {
         applied: Int = 0,
         conflicts: Int = 0,
         pulled: Int = 0,
-        cursor: String = "0"
+        cursor: String = "0",
+        deferred: Int = 0
     ) {
         self.skipped = skipped
         self.pushed = pushed
@@ -95,5 +99,6 @@ public struct SyncRunSummary: Sendable, Equatable {
         self.conflicts = conflicts
         self.pulled = pulled
         self.cursor = cursor
+        self.deferred = deferred
     }
 }

@@ -276,30 +276,135 @@ final class StarterDataTests: XCTestCase {
         XCTAssertEqual(try store.conflicts(tenantId: tenantId).count, 1)
     }
 
-    func testUnregisteredResourceThrowsInsteadOfAdvancing() throws {
+    func testUnregisteredResourceIsSkippedButKnownChangesStillApply() throws {
         let store = try makeStore()
-        XCTAssertThrowsError(
-            try store.applyRemoteChanges(
-                [
-                    RemoteSyncChange(
-                        seq: "1",
-                        resource: "missing_resource",
-                        recordId: UUID(),
-                        operation: .upsert,
-                        version: 1,
-                        payload: .object([:]),
-                        changedAt: Date()
-                    ),
-                ],
-                tenantId: UUID(),
-                policies: [:]
-            )
-        ) { error in
-            guard case LocalStoreError.unregisteredResource(let resource) = error else {
-                return XCTFail("Expected unregisteredResource, got \(error)")
-            }
-            XCTAssertEqual(resource, "missing_resource")
+        let tenantId = UUID()
+        let repo = Repository<TestItem>(store: store, tenantId: tenantId)
+        let knownId = UUID()
+
+        let applied = try store.applyRemoteChanges(
+            [
+                RemoteSyncChange(
+                    seq: "1",
+                    resource: "missing_resource",
+                    recordId: UUID(),
+                    operation: .upsert,
+                    version: 1,
+                    payload: .object([:]),
+                    changedAt: Date()
+                ),
+                RemoteSyncChange(
+                    seq: "2",
+                    resource: TestItem.syncResource,
+                    recordId: knownId,
+                    operation: .upsert,
+                    version: 1,
+                    payload: .object(["title": .string("known"), "note": .null]),
+                    changedAt: Date()
+                ),
+            ],
+            tenantId: tenantId,
+            policies: [:]
+        )
+
+        XCTAssertEqual(applied, 1)
+        XCTAssertEqual(try repo.fetchAll().map(\.title), ["known"])
+    }
+
+    func testNewerRemoteChangeDoesNotOverwriteParkedConflictAndRefreshesSnapshot() throws {
+        let store = try makeStore()
+        let tenantId = UUID()
+        let repo = Repository<TestItem>(store: store, tenantId: tenantId)
+        let item = TestItem()
+        item.title = "local v1"
+        try repo.insert(item)
+        item.serverVersion = 2
+        item.syncState = .synced
+        store.removePendingOperations(recordId: item.id, tenantId: tenantId)
+        try store.save()
+        try repo.update(item) {
+            $0.title = "local v2"
+            $0.note = "mine"
         }
+
+        func remote(version: Int, title: String) -> RemoteSyncChange {
+            RemoteSyncChange(
+                seq: String(version),
+                resource: TestItem.syncResource,
+                recordId: item.id,
+                operation: .upsert,
+                version: version,
+                payload: .object(["title": .string(title), "note": .null]),
+                changedAt: Date()
+            )
+        }
+
+        _ = try store.applyRemoteChanges([remote(version: 3, title: "remote v3")], tenantId: tenantId, policies: [TestItem.syncResource: .manual])
+        XCTAssertEqual(item.syncState, .conflict)
+        XCTAssertEqual(item.title, "local v2")
+        XCTAssertEqual(item.serverVersion, 2)
+        let firstConflict = try XCTUnwrap(try store.conflicts(tenantId: tenantId).first)
+        XCTAssertEqual(firstConflict.remoteVersion, 3)
+        XCTAssertEqual(firstConflict.remotePayload?["title"]?.stringValue, "remote v3")
+
+        // A second remote update must not clobber the parked local row; it only refreshes the snapshot.
+        _ = try store.applyRemoteChanges([remote(version: 4, title: "remote v4")], tenantId: tenantId, policies: [TestItem.syncResource: .manual])
+        XCTAssertEqual(item.syncState, .conflict)
+        XCTAssertEqual(item.title, "local v2")
+        XCTAssertEqual(item.note, "mine")
+        XCTAssertTrue(try store.pendingOperations(tenantId: tenantId).isEmpty)
+        let conflicts = try store.conflicts(tenantId: tenantId)
+        XCTAssertEqual(conflicts.count, 1)
+        let updatedConflict = try XCTUnwrap(conflicts.first)
+        XCTAssertEqual(updatedConflict.id, firstConflict.id)
+        XCTAssertEqual(updatedConflict.remoteVersion, 4)
+        XCTAssertEqual(updatedConflict.remotePayload?["title"]?.stringValue, "remote v4")
+
+        try store.resolveConflict(conflictId: updatedConflict.id, tenantId: tenantId, resolution: .keepLocal)
+        let resolvedItem = try XCTUnwrap(try repo.fetchAll(includeDeleted: true).first)
+        XCTAssertEqual(resolvedItem.syncState, .pendingUpsert)
+        XCTAssertEqual(resolvedItem.serverVersion, 4)
+        XCTAssertEqual(resolvedItem.title, "local v2")
+        let operations = try store.pendingOperations(tenantId: tenantId)
+        XCTAssertEqual(operations.count, 1)
+        XCTAssertEqual(operations.first?.baseVersion, 4)
+        XCTAssertEqual(operations.first?.payload?["title"]?.stringValue, "local v2")
+        XCTAssertTrue(try store.conflicts(tenantId: tenantId).isEmpty)
+    }
+
+    func testResolveConflictAcceptRemoteAppliesSnapshot() throws {
+        let store = try makeStore()
+        let tenantId = UUID()
+        let repo = Repository<TestItem>(store: store, tenantId: tenantId)
+        let item = TestItem()
+        item.title = "local"
+        try repo.insert(item)
+        item.serverVersion = 1
+        item.syncState = .synced
+        store.removePendingOperations(recordId: item.id, tenantId: tenantId)
+        try store.save()
+        try repo.update(item) { $0.title = "local edit" }
+
+        let remote = RemoteSyncChange(
+            seq: "5",
+            resource: TestItem.syncResource,
+            recordId: item.id,
+            operation: .upsert,
+            version: 5,
+            payload: .object(["title": .string("remote wins"), "note": .null]),
+            changedAt: Date()
+        )
+        _ = try store.applyRemoteChanges([remote], tenantId: tenantId, policies: [TestItem.syncResource: .manual])
+        let conflict = try XCTUnwrap(try store.conflicts(tenantId: tenantId).first)
+
+        try store.resolveConflict(conflictId: conflict.id, tenantId: tenantId, resolution: .acceptRemote)
+
+        let resolved = try XCTUnwrap(try repo.fetchAll(includeDeleted: true).first)
+        XCTAssertEqual(resolved.title, "remote wins")
+        XCTAssertEqual(resolved.serverVersion, 5)
+        XCTAssertEqual(resolved.syncState, .synced)
+        XCTAssertTrue(try store.pendingOperations(tenantId: tenantId).isEmpty)
+        XCTAssertTrue(try store.conflicts(tenantId: tenantId).isEmpty)
     }
 
     func testGuestMigrationMovesOnlyNewGuestRowsAfterPreviousMigration() throws {

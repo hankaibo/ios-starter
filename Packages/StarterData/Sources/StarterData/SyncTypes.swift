@@ -14,6 +14,14 @@ public enum SyncOperation: String, Codable, Sendable {
     case delete
 }
 
+/// How a user resolves a parked manual conflict.
+public enum ConflictResolution: String, Sendable, Codable, CaseIterable {
+    /// Keep the local payload: rebase it on the remote version and queue it for push.
+    case keepLocal
+    /// Accept the server payload/version and clear the conflict.
+    case acceptRemote
+}
+
 /// Per-resource conflict handling. Registered by the app; never a blanket last-write-wins.
 public enum ConflictPolicy: Sendable {
     case lastWriteWins
@@ -33,6 +41,7 @@ public struct PendingOperationSnapshot: Sendable, Identifiable {
     public let attempts: Int
     public let lastError: String?
     public let tenantId: UUID?
+    public let lastAttemptAt: Date?
 
     public var id: String { idempotencyKey }
 
@@ -45,7 +54,8 @@ public struct PendingOperationSnapshot: Sendable, Identifiable {
         baseVersion: Int?,
         attempts: Int,
         lastError: String?,
-        tenantId: UUID?
+        tenantId: UUID?,
+        lastAttemptAt: Date? = nil
     ) {
         self.idempotencyKey = idempotencyKey
         self.resource = resource
@@ -56,6 +66,7 @@ public struct PendingOperationSnapshot: Sendable, Identifiable {
         self.attempts = attempts
         self.lastError = lastError
         self.tenantId = tenantId
+        self.lastAttemptAt = lastAttemptAt
     }
 }
 
@@ -117,7 +128,8 @@ public struct RemoteSyncChange: Sendable {
     public let operation: SyncOperation
     public let version: Int
     public let payload: JSONValue?
-    public let changedAt: Date
+    /// `nil` when the wire timestamp could not be parsed; callers must not fabricate a date.
+    public let changedAt: Date?
 
     public init(
         seq: String,
@@ -126,7 +138,7 @@ public struct RemoteSyncChange: Sendable {
         operation: SyncOperation,
         version: Int,
         payload: JSONValue?,
-        changedAt: Date
+        changedAt: Date?
     ) {
         self.seq = seq
         self.resource = resource

@@ -16,6 +16,7 @@ public final class PendingOperation {
     public var lastError: String?
     /// `nil` for guest workspace mutations; set to tenant UUID once migrated.
     public var tenantId: UUID?
+    public var lastAttemptAt: Date?
 
     public init(
         idempotencyKey: String = UUID().uuidString,
@@ -27,7 +28,8 @@ public final class PendingOperation {
         createdAt: Date = Date(),
         attempts: Int = 0,
         lastError: String? = nil,
-        tenantId: UUID? = nil
+        tenantId: UUID? = nil,
+        lastAttemptAt: Date? = nil
     ) {
         self.idempotencyKey = idempotencyKey
         self.resource = resource
@@ -39,6 +41,7 @@ public final class PendingOperation {
         self.attempts = attempts
         self.lastError = lastError
         self.tenantId = tenantId
+        self.lastAttemptAt = lastAttemptAt
     }
 
     public var operation: SyncOperation {
@@ -97,6 +100,7 @@ public final class SyncConflictRecord {
     public var localPayloadData: Data?
     public var remotePayloadData: Data?
     public var remoteVersion: Int
+    public var remoteOperationRaw: String?
     public var createdAt: Date
     public var resolvedAt: Date?
 
@@ -107,6 +111,7 @@ public final class SyncConflictRecord {
         tenantId: UUID?,
         localPayload: JSONValue?,
         remotePayload: JSONValue?,
+        remoteOperation: SyncOperation = .upsert,
         remoteVersion: Int,
         createdAt: Date = Date()
     ) {
@@ -117,6 +122,7 @@ public final class SyncConflictRecord {
         self.localPayloadData = try? localPayload?.encodedData()
         self.remotePayloadData = try? remotePayload?.encodedData()
         self.remoteVersion = remoteVersion
+        self.remoteOperationRaw = remoteOperation.rawValue
         self.createdAt = createdAt
         self.resolvedAt = nil
     }
@@ -129,6 +135,11 @@ public final class SyncConflictRecord {
     public var remotePayload: JSONValue? {
         guard let remotePayloadData else { return nil }
         return try? JSONValue.decode(from: remotePayloadData)
+    }
+
+    public var remoteOperation: SyncOperation {
+        get { remoteOperationRaw.flatMap(SyncOperation.init(rawValue:)) ?? .upsert }
+        set { remoteOperationRaw = newValue.rawValue }
     }
 }
 

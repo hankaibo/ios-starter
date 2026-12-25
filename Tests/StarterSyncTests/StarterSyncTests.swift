@@ -227,13 +227,93 @@ final class StarterSyncTests: XCTestCase {
         let engine = makeEngine(storage: storage)
         let tenant = tenantId
         let firstTask = Task { try await engine.sync(tenantId: tenant) }
+        try await Task.sleep(for: .milliseconds(20))
         let secondTask = Task { try await engine.sync(tenantId: tenant) }
         let firstSummary = try await firstTask.value
         let secondSummary = try await secondTask.value
 
         XCTAssertFalse(firstSummary.skipped)
         XCTAssertFalse(secondSummary.skipped)
-        XCTAssertEqual(firstSummary.applied + secondSummary.applied, 1)
+        // The queued caller coalesces into the in-flight pass instead of running another round.
+        XCTAssertEqual(firstSummary.applied, 1)
+        XCTAssertEqual(secondSummary.applied, 1)
+    }
+
+    func testBackoffSkipsRecentlyFailedOperation() async throws {
+        let recordId = UUID()
+        let failed = PendingOperationSnapshot(
+            idempotencyKey: "key-backoff",
+            resource: "sample_item",
+            recordId: recordId,
+            operation: .upsert,
+            payload: .object(["title": .string("local")]),
+            baseVersion: 0,
+            attempts: 1,
+            lastError: "offline",
+            tenantId: tenantId,
+            lastAttemptAt: Date()
+        )
+        let storage = FakeSyncStorage(pending: [failed])
+        defer { SyncMockURLProtocol.handler = nil }
+        var pushCalls = 0
+        SyncMockURLProtocol.handler = { request in
+            if (request.url?.path ?? "").hasSuffix("/sync/push") {
+                pushCalls += 1
+            }
+            return (200, Data(#"{"cursor":"0","hasMore":false,"changes":[],"results":[]}"#.utf8))
+        }
+
+        let summary = try await makeEngine(storage: storage).sync(tenantId: tenantId)
+        XCTAssertEqual(summary.deferred, 1)
+        XCTAssertEqual(summary.pushed, 0)
+        XCTAssertEqual(pushCalls, 0)
+
+        // force bypasses backoff and dead-letter checks
+        _ = try await makeEngine(storage: storage).sync(tenantId: tenantId, force: true)
+        XCTAssertEqual(pushCalls, 1)
+    }
+
+    func testCancelledQueuedCallerLeavesWithoutRunning() async throws {
+        let recordId = UUID()
+        let storage = FakeSyncStorage(pending: [pendingSnapshot(key: "key-1", recordId: recordId)])
+        defer { SyncMockURLProtocol.handler = nil }
+
+        SyncMockURLProtocol.handler = { request in
+            usleep(150_000)
+            if (request.url?.path ?? "").hasSuffix("/sync/push") {
+                let body: [String: Any] = [
+                    "results": [[
+                        "idempotencyKey": "key-1",
+                        "resource": "sample_item",
+                        "recordId": recordId.uuidString,
+                        "operation": "upsert",
+                        "status": "applied",
+                        "version": 2,
+                        "payload": ["title": "local"],
+                    ]],
+                ]
+                return (200, try JSONSerialization.data(withJSONObject: body))
+            }
+            return (200, Data(#"{"cursor":"0","hasMore":false,"changes":[]}"#.utf8))
+        }
+
+        let engine = makeEngine(storage: storage)
+        let tenant = tenantId
+        let first = Task { try await engine.sync(tenantId: tenant) }
+        try await Task.sleep(for: .milliseconds(20))
+        let second = Task { try await engine.sync(tenantId: tenant) }
+        try await Task.sleep(for: .milliseconds(20))
+        second.cancel()
+
+        do {
+            _ = try await second.value
+            XCTFail("Expected cancellation")
+        } catch is CancellationError {
+            // expected
+        }
+        let firstSummary = try await first.value
+        XCTAssertFalse(firstSummary.skipped)
+        XCTAssertEqual(firstSummary.applied, 1)
     }
 }
 
@@ -246,6 +326,7 @@ private final class FakeSyncStorage: SyncLocalStoring, @unchecked Sendable {
     var remoteChanges: [RemoteSyncChange] = []
     var cursors: [String: String] = [:]
     var policiesSeen: [String: ConflictPolicy] = [:]
+    var registered: [String] = []
 
     init(pending: [PendingOperationSnapshot]) {
         self.pending = pending
@@ -291,6 +372,10 @@ private final class FakeSyncStorage: SyncLocalStoring, @unchecked Sendable {
 
     func setCursor(_ cursor: String, scope: String) throws {
         cursors[scope] = cursor
+    }
+
+    func registeredResources() -> [String] {
+        registered
     }
 }
 
