@@ -97,22 +97,19 @@ public extension JSONDecoder {
     }
 }
 
-/// Stateless ISO8601 parsing helpers (no shared formatter instance).
+/// ISO8601 parsing helpers backed by shared, Sendable format styles.
 public enum ISO8601Date {
+    private static let fractionalStyle = Date.ISO8601FormatStyle(includingFractionalSeconds: true)
+    private static let plainStyle = Date.ISO8601FormatStyle()
+
     public static func parse(_ string: String) -> Date? {
-        let fractional = ISO8601DateFormatter()
-        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let date = fractional.date(from: string) {
+        if let date = try? fractionalStyle.parse(string) {
             return date
         }
-        let plain = ISO8601DateFormatter()
-        plain.formatOptions = [.withInternetDateTime]
-        return plain.date(from: string)
+        return try? plainStyle.parse(string)
     }
 
     public static func string(from date: Date) -> String {
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return formatter.string(from: date)
+        fractionalStyle.format(date)
     }
 }

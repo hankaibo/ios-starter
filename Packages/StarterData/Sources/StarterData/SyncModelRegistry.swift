@@ -75,6 +75,11 @@ final class SyncModelRegistry {
         let existing = try find(Model.self, recordId: change.recordId, tenantId: tenantId, context: store.context)
 
         if let model = existing {
+            // Ignore stale or already-applied changes: never let an older server version
+            // overwrite a newer local copy.
+            if let serverVersion = model.serverVersion, change.version <= serverVersion {
+                return
+            }
             let pending = store.hasPendingOperation(recordId: change.recordId, tenantId: tenantId)
             if pending {
                 // Echo of this device's own change: local metadata already reflects the version.
@@ -85,6 +90,9 @@ final class SyncModelRegistry {
                 case .clientWins:
                     return
                 case .manual:
+                    // Consistent with push-conflict handling: park the pending operation so
+                    // it is not re-pushed until the user resolves the conflict.
+                    store.removePendingOperations(recordId: change.recordId, tenantId: tenantId)
                     model.syncState = .conflict
                     store.recordConflict(
                         resource: change.resource,

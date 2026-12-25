@@ -160,6 +160,61 @@ final class StarterSyncTests: XCTestCase {
         XCTAssertTrue(storage.remoteChanges.isEmpty)
         XCTAssertTrue(storage.cursors.isEmpty)
     }
+
+    func testMissingPushResultMarksOperationFailed() async throws {
+        let recordId = UUID()
+        let storage = FakeSyncStorage(pending: [pendingSnapshot(key: "key-missing", recordId: recordId)])
+        defer { SyncMockURLProtocol.handler = nil }
+
+        SyncMockURLProtocol.handler = { request in
+            if (request.url?.path ?? "").hasSuffix("/sync/push") {
+                return (200, Data(#"{"results":[]}"#.utf8))
+            }
+            return (200, Data(#"{"cursor":"0","hasMore":false,"changes":[]}"#.utf8))
+        }
+
+        let summary = try await makeEngine(storage: storage).sync(tenantId: tenantId)
+
+        XCTAssertEqual(summary.pushed, 1)
+        XCTAssertEqual(summary.applied, 0)
+        XCTAssertEqual(storage.failed.map(\.key), ["key-missing"])
+    }
+
+    func testConcurrentSyncCallsWaitInsteadOfSkipping() async throws {
+        let recordId = UUID()
+        let storage = FakeSyncStorage(pending: [pendingSnapshot(key: "key-1", recordId: recordId)])
+        defer { SyncMockURLProtocol.handler = nil }
+
+        SyncMockURLProtocol.handler = { request in
+            usleep(80_000)
+            if (request.url?.path ?? "").hasSuffix("/sync/push") {
+                let body: [String: Any] = [
+                    "results": [[
+                        "idempotencyKey": "key-1",
+                        "resource": "sample_item",
+                        "recordId": recordId.uuidString,
+                        "operation": "upsert",
+                        "status": "applied",
+                        "version": 2,
+                        "payload": ["title": "local"],
+                    ]],
+                ]
+                return (200, try JSONSerialization.data(withJSONObject: body))
+            }
+            return (200, Data(#"{"cursor":"0","hasMore":false,"changes":[]}"#.utf8))
+        }
+
+        let engine = makeEngine(storage: storage)
+        let tenant = tenantId
+        let firstTask = Task { try await engine.sync(tenantId: tenant) }
+        let secondTask = Task { try await engine.sync(tenantId: tenant) }
+        let firstSummary = try await firstTask.value
+        let secondSummary = try await secondTask.value
+
+        XCTAssertFalse(firstSummary.skipped)
+        XCTAssertFalse(secondSummary.skipped)
+        XCTAssertEqual(firstSummary.applied + secondSummary.applied, 1)
+    }
 }
 
 @MainActor

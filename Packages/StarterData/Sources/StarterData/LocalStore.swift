@@ -6,6 +6,20 @@ import SwiftData
 ///
 /// `Repository` is the only business read/write entry point. Sync coordination goes through
 /// `pendingOperations` / `markMutationApplied` / `applyRemoteChanges` below.
+public enum LocalStoreError: Error, LocalizedError, Sendable {
+    case tenantMismatch(recordId: UUID)
+    case unregisteredResource(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .tenantMismatch(let recordId):
+            return "Record \(recordId.uuidString) does not belong to the selected workspace."
+        case .unregisteredResource(let resource):
+            return "Sync resource \"\(resource)\" is not registered. Register its SyncableModel before syncing."
+        }
+    }
+}
+
 @MainActor
 public final class LocalStore {
     public let container: ModelContainer
@@ -73,6 +87,9 @@ public final class LocalStore {
         tenantId: UUID?,
         mutate: (Model) -> Void
     ) throws {
+        guard model.tenantId == tenantId else {
+            throw LocalStoreError.tenantMismatch(recordId: model.id)
+        }
         mutate(model)
         model.updatedAt = Date()
         model.deletedAt = nil
@@ -88,6 +105,9 @@ public final class LocalStore {
     }
 
     public func delete<Model: SyncableModel>(_ model: Model, tenantId: UUID?) throws {
+        guard model.tenantId == tenantId else {
+            throw LocalStoreError.tenantMismatch(recordId: model.id)
+        }
         let key = PendingOperation.uniqueKey(recordId: model.id, tenantId: tenantId)
         if model.serverVersion == nil {
             removePendingOperations(recordId: model.id, tenantId: tenantId)
@@ -123,7 +143,10 @@ public final class LocalStore {
     ) throws {
         let operations = try context.fetch(FetchDescriptor<PendingOperation>())
             .filter { $0.recordId == model.id && $0.tenantId == tenantId }
-            .sorted { $0.createdAt < $1.createdAt }
+            .sorted {
+                if $0.createdAt != $1.createdAt { return $0.createdAt < $1.createdAt }
+                return $0.idempotencyKey < $1.idempotencyKey
+            }
 
         if let last = operations.last, last.attempts == 0 {
             last.resource = Model.syncResource
@@ -241,7 +264,9 @@ public final class LocalStore {
         var appliedCount = 0
         for change in changes {
             guard let handler = registry.handler(for: change.resource) else {
-                continue
+                // Never swallow changes for an unknown resource: abort so the caller does not
+                // advance the pull cursor past data the app cannot apply.
+                throw LocalStoreError.unregisteredResource(change.resource)
             }
             let policy = policies[change.resource] ?? .manual
             try handler.applyRemote(self, change, tenantId, policy)
@@ -357,15 +382,11 @@ public final class LocalStore {
         try save()
     }
 
-    /// Moves all guest records and queued operations into the personal tenant exactly once.
+    /// Moves all guest (tenant-less) records and queued operations into the given tenant.
+    /// Rows already belonging to another tenant are untouched, so this is safe to call on
+    /// every sign-in: only newly created guest data is migrated.
     public func migrateGuestData(to tenantId: UUID) throws {
         let state = try workspaceState()
-        guard !state.guestMigrated else {
-            state.currentTenantId = tenantId
-            state.updatedAt = Date()
-            try save()
-            return
-        }
 
         for handler in registry.allHandlers() {
             try handler.reassignGuest(context, tenantId)

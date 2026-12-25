@@ -76,7 +76,7 @@ public extension JSONValue {
     }
 
     var intValue: Int? {
-        if case .number(let value) = self { return Int(value) }
+        if case .number(let value) = self { return Int(exactly: value) }
         return nil
     }
 

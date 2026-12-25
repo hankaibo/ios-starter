@@ -17,16 +17,27 @@ public struct StarterLegalLinks: Sendable, Equatable, Codable {
         self.supportURL = supportURL
     }
 
+    /// A legal link is usable only when it is a well-formed HTTPS URL with a host.
+    public static func isUsableLink(_ url: URL?) -> Bool {
+        guard let url,
+              let scheme = url.scheme?.lowercased(),
+              scheme == "https",
+              let host = url.host,
+              !host.isEmpty
+        else { return false }
+        return true
+    }
+
     /// Auto-renewable subscriptions require functional links to both the privacy policy and
     /// the terms of use (Apple EULA or a custom EULA) in the app binary.
     public var hasSubscriptionDisclosureLinks: Bool {
-        privacyPolicyURL != nil && termsOfUseURL != nil
+        Self.isUsableLink(privacyPolicyURL) && Self.isUsableLink(termsOfUseURL)
     }
 
     public var missingSubscriptionLinks: [String] {
         var missing: [String] = []
-        if privacyPolicyURL == nil { missing.append("privacyPolicyURL") }
-        if termsOfUseURL == nil { missing.append("termsOfUseURL") }
+        if !Self.isUsableLink(privacyPolicyURL) { missing.append("privacyPolicyURL") }
+        if !Self.isUsableLink(termsOfUseURL) { missing.append("termsOfUseURL") }
         return missing
     }
 }

@@ -53,8 +53,9 @@ public actor APIClient {
         let basePath = components.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         let requestPath = request.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         components.path = "/" + [basePath, requestPath].filter { !$0.isEmpty }.joined(separator: "/")
+        // Preserve any query already present on the configured base URL and append request items.
         if !request.query.isEmpty {
-            components.queryItems = request.query
+            components.queryItems = (components.queryItems ?? []) + request.query
         }
         guard let url = components.url else {
             throw APIError.invalidURL(baseURL.absoluteString)
@@ -91,8 +92,12 @@ public actor APIClient {
             do {
                 guard let provider = tokenProvider else { throw APIError.unauthorized }
                 _ = try await provider.refreshAccessToken()
+            } catch is CancellationError {
+                throw APIError.cancelled
             } catch {
-                throw APIError.unauthorized
+                // Only an actual auth rejection becomes `.unauthorized`; transport/offline
+                // errors propagate so callers do not mistake them for an expired session.
+                throw error
             }
             return try await perform(request, allowRefresh: false)
         }
@@ -103,12 +108,38 @@ public actor APIClient {
         return data
     }
 
+    /// The backend error envelope carries `errors` as an arbitrary JSON object
+    /// (strings, arrays, nested objects). Flatten values into displayable strings.
+    private static func normalizeValidationErrors(_ raw: Any?) -> [String: String] {
+        if let errors = raw as? [String: String] {
+            return errors
+        }
+        guard let object = raw as? [String: Any] else { return [:] }
+        var normalized: [String: String] = [:]
+        for (key, value) in object {
+            switch value {
+            case let string as String:
+                normalized[key] = string
+            case let array as [Any]:
+                normalized[key] = array.map { String(describing: $0) }.joined(separator: ", ")
+            case let number as NSNumber:
+                normalized[key] = number.stringValue
+            default:
+                if let data = try? JSONSerialization.data(withJSONObject: value),
+                   let text = String(data: data, encoding: .utf8) {
+                    normalized[key] = text
+                }
+            }
+        }
+        return normalized
+    }
+
     private static func mapError(status: Int, data: Data) -> APIError {
         let payload = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
         let message = payload?["message"] as? String
         let code = payload?["code"] as? String
         let resource = payload?["resource"] as? String
-        let errors = payload?["errors"] as? [String: String] ?? [:]
+        let errors = normalizeValidationErrors(payload?["errors"])
 
         switch status {
         case 401:

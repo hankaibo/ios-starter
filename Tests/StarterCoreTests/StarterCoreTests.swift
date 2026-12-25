@@ -119,6 +119,83 @@ final class StarterCoreTests: XCTestCase {
         XCTAssertEqual(provider.refreshCount, 1)
         XCTAssertEqual(provider.token, "new-token")
     }
+
+    func testLegalLinksRejectNonHTTPSURLs() {
+        let insecure = StarterLegalLinks(
+            privacyPolicyURL: URL(string: "http://app.test/privacy")!,
+            termsOfUseURL: URL(string: "http://app.test/terms")!
+        )
+        XCTAssertFalse(insecure.hasSubscriptionDisclosureLinks)
+        XCTAssertEqual(insecure.missingSubscriptionLinks, ["privacyPolicyURL", "termsOfUseURL"])
+
+        let missingHost = StarterLegalLinks(
+            privacyPolicyURL: URL(string: "https://app.test/privacy")!,
+            termsOfUseURL: URL(string: "https://")
+        )
+        XCTAssertFalse(missingHost.hasSubscriptionDisclosureLinks)
+        XCTAssertEqual(missingHost.missingSubscriptionLinks, ["termsOfUseURL"])
+    }
+
+    func testJSONValueIntValueRejectsFractionalNumbers() {
+        XCTAssertEqual(JSONValue.number(3).intValue, 3)
+        XCTAssertNil(JSONValue.number(1.5).intValue)
+    }
+
+    @MainActor
+    func testAPIClientPreservesBaseQueryAndNormalizesValidationErrors() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [MockURLProtocol.self]
+        let session = URLSession(configuration: configuration)
+        defer {
+            let dispose = session
+            Task { dispose.invalidateAndCancel() }
+        }
+
+        let captured = URLBox()
+        MockURLProtocol.handler = { request in
+            captured.value = request.url?.absoluteString
+            if request.url?.path.hasSuffix("/invalid") == true {
+                return (422, Data(#"{"message":"Validation failed","errors":{"email":["invalid","taken"],"age":3}}"#.utf8))
+            }
+            return (200, Data("{}".utf8))
+        }
+        defer { MockURLProtocol.handler = nil }
+
+        let client = APIClient(
+            baseURL: URL(string: "https://example.test/api/v1?tenant=abc")!,
+            session: session
+        )
+
+        _ = try await client.send(
+            APIRequest(method: "GET", path: "ping", query: [URLQueryItem(name: "since", value: "1")]),
+            as: EmptyResponse.self
+        )
+        let url = try XCTUnwrap(captured.value)
+        XCTAssertTrue(url.contains("tenant=abc"), url)
+        XCTAssertTrue(url.contains("since=1"), url)
+
+        do {
+            _ = try await client.send(APIRequest(method: "POST", path: "invalid"), as: EmptyResponse.self)
+            XCTFail("Expected validation error")
+        } catch let error as APIError {
+            guard case .validation(let message, let errors) = error else {
+                return XCTFail("Unexpected error: \(error)")
+            }
+            XCTAssertEqual(message, "Validation failed")
+            XCTAssertEqual(errors["email"], "invalid, taken")
+            XCTAssertEqual(errors["age"], "3")
+        }
+    }
+}
+
+private final class URLBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _value: String?
+
+    var value: String? {
+        get { lock.lock(); defer { lock.unlock() }; return _value }
+        set { lock.lock(); defer { lock.unlock() }; _value = newValue }
+    }
 }
 
 @MainActor

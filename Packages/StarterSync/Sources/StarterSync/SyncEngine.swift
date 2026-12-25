@@ -34,7 +34,8 @@ public enum SyncEngineError: Error, LocalizedError, Sendable {
     }
 }
 
-/// Serialized push-then-pull engine. One run at a time; concurrent callers get `.skipped`.
+/// Serialized push-then-pull engine. One run at a time; concurrent callers wait for the
+/// in-flight run and then execute their own run so new mutations are not dropped.
 public actor SyncEngine {
     public static let maxPushBatch = 100
     public static let pullPageSize = 200
@@ -45,6 +46,7 @@ public actor SyncEngine {
     private let policies: [String: ConflictPolicy]
     private let maxPullPages: Int
     private var syncing = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
 
     public init(
         api: SyncAPI,
@@ -64,11 +66,20 @@ public actor SyncEngine {
 
     @discardableResult
     public func sync(tenantId: UUID, resources: [String]? = nil) async throws -> SyncRunSummary {
-        guard !syncing else {
-            return SyncRunSummary(skipped: true)
+        while syncing {
+            await withCheckedContinuation { continuation in
+                waiters.append(continuation)
+            }
         }
         syncing = true
-        defer { syncing = false }
+        defer {
+            syncing = false
+            let pendingWaiters = waiters
+            waiters.removeAll()
+            for waiter in pendingWaiters {
+                waiter.resume()
+            }
+        }
 
         var summary = SyncRunSummary()
         let scope = "tenant-\(tenantId.uuidString.lowercased())"
@@ -98,6 +109,16 @@ public actor SyncEngine {
                     )
                 }
                 throw error
+            }
+
+            let returnedKeys = Set(response.results.map(\.idempotencyKey))
+            for item in batch where !returnedKeys.contains(item.idempotencyKey) {
+                // Keep the operation queued (and visible in lastError) instead of silently
+                // assuming it was handled.
+                try? await storage.markMutationFailed(
+                    idempotencyKey: item.idempotencyKey,
+                    error: "Server push response did not include this change."
+                )
             }
 
             for result in response.results {

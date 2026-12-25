@@ -196,6 +196,137 @@ final class StarterDataTests: XCTestCase {
         XCTAssertTrue(try repo.fetchAll(includeDeleted: true).isEmpty)
     }
 
+    func testUpdateAndDeleteRejectCrossTenantModels() throws {
+        let store = try makeStore()
+        let repoA = Repository<TestItem>(store: store, tenantId: UUID())
+        let repoB = Repository<TestItem>(store: store, tenantId: UUID())
+        let item = TestItem()
+        item.title = "a"
+        try repoA.insert(item)
+
+        XCTAssertThrowsError(try repoB.update(item) { $0.title = "hijack" }) { error in
+            guard case LocalStoreError.tenantMismatch(let recordId) = error else {
+                return XCTFail("Expected tenantMismatch, got \(error)")
+            }
+            XCTAssertEqual(recordId, item.id)
+        }
+        XCTAssertThrowsError(try repoB.delete(item)) { error in
+            guard case LocalStoreError.tenantMismatch = error else {
+                return XCTFail("Expected tenantMismatch, got \(error)")
+            }
+        }
+        XCTAssertEqual(item.title, "a")
+        XCTAssertTrue(try store.pendingOperations(tenantId: repoB.tenantId).isEmpty)
+    }
+
+    func testStaleRemoteChangeDoesNotOverwriteNewerLocalVersion() throws {
+        let store = try makeStore()
+        let tenantId = UUID()
+        let repo = Repository<TestItem>(store: store, tenantId: tenantId)
+        let recordId = UUID()
+
+        func change(version: Int, title: String) -> RemoteSyncChange {
+            RemoteSyncChange(
+                seq: String(version),
+                resource: TestItem.syncResource,
+                recordId: recordId,
+                operation: .upsert,
+                version: version,
+                payload: .object(["title": .string(title), "note": .null]),
+                changedAt: Date()
+            )
+        }
+
+        _ = try store.applyRemoteChanges([change(version: 5, title: "v5")], tenantId: tenantId, policies: [:])
+        _ = try store.applyRemoteChanges([change(version: 4, title: "v4-stale")], tenantId: tenantId, policies: [:])
+
+        let item = try XCTUnwrap(try repo.fetchAll().first)
+        XCTAssertEqual(item.title, "v5")
+        XCTAssertEqual(item.serverVersion, 5)
+    }
+
+    func testPullManualConflictClearsPendingOperation() throws {
+        let store = try makeStore()
+        let tenantId = UUID()
+        let repo = Repository<TestItem>(store: store, tenantId: tenantId)
+        let item = TestItem()
+        item.title = "local"
+        try repo.insert(item)
+        XCTAssertEqual(try store.pendingOperations(tenantId: tenantId).count, 1)
+
+        _ = try store.applyRemoteChanges(
+            [
+                RemoteSyncChange(
+                    seq: "9",
+                    resource: TestItem.syncResource,
+                    recordId: item.id,
+                    operation: .upsert,
+                    version: 2,
+                    payload: .object(["title": .string("remote"), "note": .null]),
+                    changedAt: Date()
+                ),
+            ],
+            tenantId: tenantId,
+            policies: [TestItem.syncResource: .manual]
+        )
+
+        XCTAssertTrue(try store.pendingOperations(tenantId: tenantId).isEmpty)
+        XCTAssertEqual(item.syncState, .conflict)
+        XCTAssertEqual(item.title, "local")
+        XCTAssertEqual(try store.conflicts(tenantId: tenantId).count, 1)
+    }
+
+    func testUnregisteredResourceThrowsInsteadOfAdvancing() throws {
+        let store = try makeStore()
+        XCTAssertThrowsError(
+            try store.applyRemoteChanges(
+                [
+                    RemoteSyncChange(
+                        seq: "1",
+                        resource: "missing_resource",
+                        recordId: UUID(),
+                        operation: .upsert,
+                        version: 1,
+                        payload: .object([:]),
+                        changedAt: Date()
+                    ),
+                ],
+                tenantId: UUID(),
+                policies: [:]
+            )
+        ) { error in
+            guard case LocalStoreError.unregisteredResource(let resource) = error else {
+                return XCTFail("Expected unregisteredResource, got \(error)")
+            }
+            XCTAssertEqual(resource, "missing_resource")
+        }
+    }
+
+    func testGuestMigrationMovesOnlyNewGuestRowsAfterPreviousMigration() throws {
+        let store = try makeStore()
+        let guest = Repository<TestItem>(store: store, tenantId: nil)
+        let first = TestItem()
+        first.title = "first"
+        try guest.insert(first)
+
+        let tenantA = UUID()
+        try store.migrateGuestData(to: tenantA)
+
+        let second = TestItem()
+        second.title = "second"
+        try guest.insert(second)
+
+        let tenantB = UUID()
+        try store.migrateGuestData(to: tenantB)
+
+        let repoA = Repository<TestItem>(store: store, tenantId: tenantA)
+        let repoB = Repository<TestItem>(store: store, tenantId: tenantB)
+        XCTAssertEqual(try repoA.fetchAll().map(\.title), ["first"])
+        XCTAssertEqual(try repoB.fetchAll().map(\.title), ["second"])
+        XCTAssertTrue(try guest.fetchAll().isEmpty)
+        XCTAssertEqual(try store.pendingOperations(tenantId: tenantB).count, 1)
+    }
+
     func testCursorIsScopedAndDefaultsToZero() throws {
         let store = try makeStore()
         XCTAssertEqual(try store.cursor(scope: "tenant-a"), "0")
