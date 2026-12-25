@@ -16,12 +16,12 @@ public protocol SyncLocalStoring: AnyObject, Sendable {
         tenantId: UUID,
         policies: [String: ConflictPolicy]
     ) throws
-    /// Increments the attempt counter. When `deadLetterAttempts` is provided the operation is
-    /// immediately parked at that attempt cap so it no longer blocks or retries automatically.
+    /// Increments the transport attempt counter, or flags the operation as a server-rejected
+    /// dead letter when `deadLettered` is true. Dead letters are skipped until retried explicitly.
     @MainActor func markMutationFailed(
         idempotencyKey: String,
         error: String,
-        deadLetterAttempts: Int?
+        deadLettered: Bool
     ) throws
     @MainActor func applyRemoteChanges(
         _ changes: [RemoteSyncChange],
@@ -52,12 +52,11 @@ public enum SyncEngineError: Error, LocalizedError, Sendable {
 /// - One pass runs at a time. Concurrent callers are coalesced: callers with the same
 ///   tenant/resource filter share a single trailing pass instead of running N full rounds.
 /// - Waiting is cancellation-aware; a cancelled caller leaves the queue without running.
-/// - Failed operations back off exponentially and stop at `maxPushAttempts` until
-///   `LocalStore.retryFailedOperations` resets them.
+/// - Transport failures back off exponentially up to the 300s cap; only server-rejected
+///   changes become dead letters, skipped until `LocalStore.retryFailedOperations` resets them.
 public actor SyncEngine {
     public static let maxPushBatch = 100
     public static let pullPageSize = 200
-    public static let maxPushAttempts = 5
 
     private struct QueuedRequest {
         let id: UUID
@@ -257,7 +256,7 @@ public actor SyncEngine {
         var eligible: [PendingOperationSnapshot] = []
         for item in allPending {
             if !force {
-                if item.attempts >= Self.maxPushAttempts {
+                if item.deadLettered {
                     summary.deferred += 1
                     continue
                 }
@@ -296,7 +295,7 @@ public actor SyncEngine {
                     try? await storage.markMutationFailed(
                         idempotencyKey: item.idempotencyKey,
                         error: String(describing: error),
-                        deadLetterAttempts: nil
+                        deadLettered: false
                     )
                 }
                 throw error
@@ -307,7 +306,7 @@ public actor SyncEngine {
                 try? await storage.markMutationFailed(
                     idempotencyKey: item.idempotencyKey,
                     error: "Server push response did not include this change.",
-                    deadLetterAttempts: nil
+                    deadLettered: false
                 )
             }
 
@@ -344,7 +343,7 @@ public actor SyncEngine {
                     try await storage.markMutationFailed(
                         idempotencyKey: result.idempotencyKey,
                         error: "[\(code)] \(message)",
-                        deadLetterAttempts: Self.maxPushAttempts
+                        deadLettered: true
                     )
                     summary.failed += 1
                 }
@@ -400,7 +399,7 @@ public actor SyncEngine {
     }
 
     static func backoffDelay(attempts: Int) -> TimeInterval {
-        min(300, pow(2, Double(min(max(attempts, 1), 8))))
+        min(300, pow(2, Double(min(max(attempts, 1), 9))))
     }
 }
 

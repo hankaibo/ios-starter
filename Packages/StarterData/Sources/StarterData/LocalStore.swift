@@ -29,10 +29,6 @@ public enum LocalStoreError: Error, LocalizedError, Sendable {
 
 @MainActor
 public final class LocalStore {
-    /// Transport failures (offline, timeout, 5xx) only drive exponential backoff and stop
-    /// below `SyncEngine.maxPushAttempts`, so flaky networks can never dead-letter a change.
-    public static let maxTransportRetryAttempts = 4
-
     public let container: ModelContainer
     public let context: ModelContext
     private let registry = SyncModelRegistry()
@@ -49,7 +45,7 @@ public final class LocalStore {
         inMemory: Bool = false,
         migrationPlan: (any SchemaMigrationPlan.Type)? = nil
     ) throws -> ModelContainer {
-        let schema = Schema(StarterDataSchemaV1.models + additionalModels)
+        let schema = Schema(StarterDataSchemaV2.models + additionalModels)
         let configuration = ModelConfiguration(
             "StarterData",
             schema: schema,
@@ -205,7 +201,8 @@ public final class LocalStore {
                     attempts: operation.attempts,
                     lastError: operation.lastError,
                     tenantId: operation.tenantId,
-                    lastAttemptAt: operation.lastAttemptAt
+                    lastAttemptAt: operation.lastAttemptAt,
+                    deadLettered: operation.deadLettered
                 )
             }
     }
@@ -286,15 +283,16 @@ public final class LocalStore {
     public func markMutationFailed(
         idempotencyKey: String,
         error: String,
-        deadLetterAttempts: Int?
+        deadLettered: Bool
     ) throws {
         let operations = try context.fetch(FetchDescriptor<PendingOperation>())
         guard let operation = operations.first(where: { $0.idempotencyKey == idempotencyKey }) else {
             return
         }
-        if let deadLetterAttempts {
-            operation.attempts = max(operation.attempts + 1, deadLetterAttempts)
-        } else if operation.attempts < Self.maxTransportRetryAttempts {
+        if deadLettered {
+            operation.deadLettered = true
+        } else if !operation.deadLettered, operation.attempts < 1_000_000 {
+            // Transport failures keep growing `attempts` so backoff can reach its 300s cap.
             operation.attempts += 1
         }
         operation.lastAttemptAt = Date()
@@ -429,15 +427,31 @@ public final class LocalStore {
         try save()
     }
 
-    /// Clears retry/dead-letter state so failed operations can be pushed again (manual
-    /// "retry failed"). `lastAttemptAt` is intentionally kept so already-sent operations
-    /// never coalesce a new edit into their frozen idempotency key.
+    /// Clears dead-letter state so server-rejected operations can be pushed again (manual
+    /// "retry failed"). Operations merely waiting on transport backoff are untouched.
+    /// `lastAttemptAt` is kept so already-sent operations never coalesce a new edit into
+    /// their frozen idempotency key.
     public func retryFailedOperations(tenantId: UUID) throws {
         let operations = try context.fetch(FetchDescriptor<PendingOperation>())
-        for operation in operations where operation.tenantId == tenantId && operation.attempts > 0 {
+        for operation in operations where operation.tenantId == tenantId && operation.deadLettered {
+            operation.deadLettered = false
             operation.attempts = 0
             operation.lastError = nil
         }
+        try save()
+    }
+
+    /// Drops an open conflict record without applying either side (for orphaned conflicts
+    /// whose local row was removed outside `Repository`).
+    public func dismissConflict(conflictId: UUID, tenantId: UUID) throws {
+        let records = try context.fetch(FetchDescriptor<SyncConflictRecord>())
+        guard let record = records.first(where: {
+            $0.id == conflictId && $0.tenantId == tenantId && $0.resolvedAt == nil
+        }) else {
+            throw LocalStoreError.conflictNotFound(conflictId)
+        }
+        removePendingOperations(recordId: record.recordId, tenantId: tenantId)
+        record.resolvedAt = Date()
         try save()
     }
 

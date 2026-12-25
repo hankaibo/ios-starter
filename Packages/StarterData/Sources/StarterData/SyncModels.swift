@@ -17,6 +17,9 @@ public final class PendingOperation {
     /// `nil` for guest workspace mutations; set to tenant UUID once migrated.
     public var tenantId: UUID?
     public var lastAttemptAt: Date?
+    /// Server rejected this change deterministically; skipped until `retryFailedOperations`.
+    /// Transport failures only increment `attempts` and never set this flag.
+    public var deadLettered: Bool = false
 
     public init(
         idempotencyKey: String = UUID().uuidString,
@@ -29,7 +32,8 @@ public final class PendingOperation {
         attempts: Int = 0,
         lastError: String? = nil,
         tenantId: UUID? = nil,
-        lastAttemptAt: Date? = nil
+        lastAttemptAt: Date? = nil,
+        deadLettered: Bool = false
     ) {
         self.idempotencyKey = idempotencyKey
         self.resource = resource
@@ -42,6 +46,7 @@ public final class PendingOperation {
         self.lastError = lastError
         self.tenantId = tenantId
         self.lastAttemptAt = lastAttemptAt
+        self.deadLettered = deadLettered
     }
 
     public var operation: SyncOperation {
@@ -143,8 +148,18 @@ public final class SyncConflictRecord {
     }
 }
 
+/// Legacy schema identifier kept for migration-plan compatibility.
 public enum StarterDataSchemaV1: VersionedSchema {
     public static let versionIdentifier = Schema.Version(1, 0, 0)
+
+    public static var models: [any PersistentModel.Type] {
+        StarterDataSchemaV2.models
+    }
+}
+
+/// Current schema; v2 adds `PendingOperation.deadLettered`.
+public enum StarterDataSchemaV2: VersionedSchema {
+    public static let versionIdentifier = Schema.Version(2, 0, 0)
 
     public static var models: [any PersistentModel.Type] {
         [
@@ -156,13 +171,15 @@ public enum StarterDataSchemaV1: VersionedSchema {
     }
 }
 
-/// Empty migration plan template; apps append business schema versions and stages.
+/// Migration plan template; apps append business schema versions and stages.
 public enum StarterMigrationPlan: SchemaMigrationPlan {
     public static var schemas: [any VersionedSchema.Type] {
-        [StarterDataSchemaV1.self]
+        [StarterDataSchemaV1.self, StarterDataSchemaV2.self]
     }
 
     public static var stages: [MigrationStage] {
-        []
+        [
+            .lightweight(fromVersion: StarterDataSchemaV1.self, toVersion: StarterDataSchemaV2.self),
+        ]
     }
 }

@@ -1,3 +1,4 @@
+import StarterCore
 import StarterData
 import StarterUI
 import SwiftUI
@@ -46,14 +47,14 @@ struct ItemsTabView: View {
                     Text("同步")
                 }
 
-                if !model.conflicts.isEmpty || model.retryableOperationCount > 0 {
+                if !model.conflicts.isEmpty || model.deadLetterCount > 0 {
                     Section {
-                        if model.retryableOperationCount > 0 {
+                        if model.deadLetterCount > 0 {
                             HStack {
-                                Text("\(model.retryableOperationCount) 条变更待重试或已被服务端拒绝")
+                                Text("\(model.deadLetterCount) 条变更被服务端拒绝，修正后可重试")
                                     .font(.footnote)
                                 Spacer()
-                                Button("重试失败项") {
+                                Button("重试被拒项") {
                                     Task { await model.retryFailedSync() }
                                 }
                                 .disabled(model.isSyncing)
@@ -63,8 +64,13 @@ struct ItemsTabView: View {
                             VStack(alignment: .leading, spacing: 8) {
                                 Text("\(conflict.resource) · 远端版本 v\(conflict.remoteVersion)")
                                     .font(.headline)
-                                Text("本地与远端都有修改，请选择保留哪一侧。")
+                                Text("本地：\(payloadSummary(conflict.localPayload))")
                                     .font(.footnote)
+                                Text("远端：\(payloadSummary(conflict.remotePayload))")
+                                    .font(.footnote)
+                                    .foregroundStyle(.secondary)
+                                Text("两边都有修改，请选择保留哪一侧。")
+                                    .font(.caption)
                                     .foregroundStyle(.secondary)
                                 HStack {
                                     Button("保留本地") {
@@ -73,6 +79,10 @@ struct ItemsTabView: View {
                                     Spacer()
                                     Button("采用远端") {
                                         Task { await model.resolveSyncConflict(conflict, resolution: .acceptRemote) }
+                                    }
+                                    Spacer()
+                                    Button("忽略", role: .destructive) {
+                                        Task { await model.dismissSyncConflict(conflict) }
                                     }
                                 }
                                 .buttonStyle(.bordered)
@@ -83,7 +93,7 @@ struct ItemsTabView: View {
                     } header: {
                         Text("需要处理")
                     } footer: {
-                        Text("“保留本地”会以远端版本号为基线重新提交本地内容；“采用远端”会丢弃本地未同步修改。")
+                        Text("“保留本地”会以远端版本号为基线重新提交本地内容；“采用远端”会丢弃本地未同步修改；“忽略”仅清除冲突记录。离线退避中的变更会自动重试，不在此处提示。")
                     }
                 }
 
@@ -163,6 +173,17 @@ struct ItemsTabView: View {
                 ItemEditorView(item: route.item)
             }
         }
+    }
+
+    private func payloadSummary(_ payload: JSONValue?) -> String {
+        guard let payload else { return "（已删除或无内容）" }
+        let title = payload["title"]?.stringValue ?? "未命名"
+        let content = payload["content"]?.stringValue ?? ""
+        let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            return title
+        }
+        return "\(title) — \(trimmed.prefix(40))"
     }
 }
 

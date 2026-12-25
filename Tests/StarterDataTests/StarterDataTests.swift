@@ -105,7 +105,7 @@ final class StarterDataTests: XCTestCase {
         XCTAssertEqual(afterEdit[1].payload?["title"]?.stringValue, "v2")
 
         // Dead-letter the first op, then reset retries: its key remains non-coalescable.
-        try store.markMutationFailed(idempotencyKey: firstKey, error: "conflict", deadLetterAttempts: 5)
+        try store.markMutationFailed(idempotencyKey: firstKey, error: "conflict", deadLettered: true)
         try store.retryFailedOperations(tenantId: tenant)
         try repo.update(item) { $0.title = "v3" }
 
@@ -468,7 +468,7 @@ final class StarterDataTests: XCTestCase {
         XCTAssertEqual(try store.pendingOperations(tenantId: tenantB).count, 1)
     }
 
-    func testTransportFailuresNeverDeadLetterAndRetryResetsAttempts() throws {
+    func testTransportFailuresKeepGrowingAttemptsWithoutDeadLettering() throws {
         let store = try makeStore()
         let tenantId = UUID()
         let repo = Repository<TestItem>(store: store, tenantId: tenantId)
@@ -477,26 +477,61 @@ final class StarterDataTests: XCTestCase {
         try repo.insert(item)
         let key = try XCTUnwrap(try store.pendingOperations(tenantId: tenantId).first?.idempotencyKey)
 
-        for _ in 0..<8 {
-            try store.markMutationFailed(idempotencyKey: key, error: "offline", deadLetterAttempts: nil)
+        for _ in 0..<9 {
+            try store.markMutationFailed(idempotencyKey: key, error: "offline", deadLettered: false)
         }
         let afterTransport = try XCTUnwrap(try store.pendingOperations(tenantId: tenantId).first)
-        XCTAssertEqual(afterTransport.attempts, LocalStore.maxTransportRetryAttempts)
-        XCTAssertLessThan(afterTransport.attempts, 5)
+        XCTAssertEqual(afterTransport.attempts, 9)
+        XCTAssertFalse(afterTransport.deadLettered)
 
         try store.markMutationFailed(
             idempotencyKey: key,
             error: "[constraint_violation] rejected",
-            deadLetterAttempts: 5
+            deadLettered: true
         )
         let afterRejection = try XCTUnwrap(try store.pendingOperations(tenantId: tenantId).first)
-        XCTAssertEqual(afterRejection.attempts, 5)
+        XCTAssertTrue(afterRejection.deadLettered)
 
         try store.retryFailedOperations(tenantId: tenantId)
         let retried = try XCTUnwrap(try store.pendingOperations(tenantId: tenantId).first)
         XCTAssertEqual(retried.attempts, 0)
+        XCTAssertFalse(retried.deadLettered)
         XCTAssertNil(retried.lastError)
         XCTAssertNotNil(retried.lastAttemptAt, "Sent idempotency keys must stay frozen after retry")
+    }
+
+    func testRetryFailedOperationsLeavesTransportBackoffUntouched() throws {
+        let store = try makeStore()
+        let tenantId = UUID()
+        let repo = Repository<TestItem>(store: store, tenantId: tenantId)
+
+        let backoffItem = TestItem()
+        backoffItem.title = "waiting for backoff"
+        try repo.insert(backoffItem)
+        let backoffKey = try XCTUnwrap(
+            try store.pendingOperations(tenantId: tenantId)
+                .first(where: { $0.recordId == backoffItem.id })?.idempotencyKey
+        )
+        try store.markMutationFailed(idempotencyKey: backoffKey, error: "offline", deadLettered: false)
+        try store.markMutationAttempted(idempotencyKeys: [backoffKey])
+
+        let rejectedItem = TestItem()
+        rejectedItem.title = "rejected"
+        try repo.insert(rejectedItem)
+        let rejectedKey = try XCTUnwrap(
+            try store.pendingOperations(tenantId: tenantId)
+                .first(where: { $0.recordId == rejectedItem.id })?.idempotencyKey
+        )
+        try store.markMutationFailed(idempotencyKey: rejectedKey, error: "[bad_request] invalid", deadLettered: true)
+
+        try store.retryFailedOperations(tenantId: tenantId)
+        let operations = try store.pendingOperations(tenantId: tenantId)
+        let backoff = try XCTUnwrap(operations.first(where: { $0.idempotencyKey == backoffKey }))
+        let rejected = try XCTUnwrap(operations.first(where: { $0.idempotencyKey == rejectedKey }))
+        XCTAssertEqual(backoff.attempts, 1)
+        XCTAssertFalse(backoff.deadLettered)
+        XCTAssertEqual(rejected.attempts, 0)
+        XCTAssertFalse(rejected.deadLettered)
     }
 
     func testResolveConflictWithMissingTargetFailsWithoutMarkingResolved() throws {
@@ -524,6 +559,19 @@ final class StarterDataTests: XCTestCase {
             XCTAssertEqual(missingId, recordId)
         }
         XCTAssertEqual(try store.conflicts(tenantId: tenantId).map(\.id), [conflict.id])
+
+        try store.dismissConflict(conflictId: conflict.id, tenantId: tenantId)
+        XCTAssertTrue(try store.conflicts(tenantId: tenantId).isEmpty)
+    }
+
+    func testContainerCreatesWithStarterMigrationPlan() throws {
+        XCTAssertNoThrow(
+            try LocalStore.makeContainer(
+                additionalModels: [TestItem.self],
+                inMemory: true,
+                migrationPlan: StarterMigrationPlan.self
+            )
+        )
     }
 
     func testCursorIsScopedAndDefaultsToZero() throws {

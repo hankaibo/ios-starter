@@ -277,7 +277,7 @@ final class StarterSyncTests: XCTestCase {
         XCTAssertEqual(storage.failed.map(\.key), ["key-poison"])
         XCTAssertTrue(storage.failed.first?.error.contains("SYNC_IDEMPOTENCY_CONFLICT") ?? false)
         XCTAssertEqual(storage.pending.map(\.idempotencyKey), ["key-poison"])
-        XCTAssertGreaterThanOrEqual(storage.pending.first?.attempts ?? 0, SyncEngine.maxPushAttempts)
+        XCTAssertEqual(storage.pending.first?.deadLettered, true)
 
         // The dead-lettered poison item stays parked and no longer blocks later passes.
         let second = try await engine.sync(tenantId: tenantId)
@@ -326,6 +326,52 @@ final class StarterSyncTests: XCTestCase {
         XCTAssertEqual(firstSummary.applied, 1)
         XCTAssertEqual(secondSummary.applied, 0)
         XCTAssertEqual(secondSummary.pushed, 0)
+    }
+
+    func testHighAttemptBackoffStillHonorsFiveMinuteCap() async throws {
+        let recordId = UUID()
+        let recentlyFailed = PendingOperationSnapshot(
+            idempotencyKey: "key-backoff-long",
+            resource: "sample_item",
+            recordId: recordId,
+            operation: .upsert,
+            payload: .object(["title": .string("local")]),
+            baseVersion: 0,
+            attempts: 9,
+            lastError: "offline",
+            tenantId: tenantId,
+            lastAttemptAt: Date().addingTimeInterval(-200)
+        )
+        let storage = FakeSyncStorage(pending: [recentlyFailed])
+        defer { SyncMockURLProtocol.handler = nil }
+        var pushCalls = 0
+        SyncMockURLProtocol.handler = { request in
+            if (request.url?.path ?? "").hasSuffix("/sync/push") {
+                pushCalls += 1
+            }
+            return (200, Data(#"{"cursor":"0","hasMore":false,"changes":[],"results":[]}"#.utf8))
+        }
+
+        let summary = try await makeEngine(storage: storage).sync(tenantId: tenantId)
+        XCTAssertEqual(summary.deferred, 1)
+        XCTAssertEqual(pushCalls, 0)
+
+        let oldFailure = PendingOperationSnapshot(
+            idempotencyKey: "key-backoff-long",
+            resource: "sample_item",
+            recordId: recordId,
+            operation: .upsert,
+            payload: .object(["title": .string("local")]),
+            baseVersion: 0,
+            attempts: 9,
+            lastError: "offline",
+            tenantId: tenantId,
+            lastAttemptAt: Date().addingTimeInterval(-301)
+        )
+        let retryStorage = FakeSyncStorage(pending: [oldFailure])
+        let retrySummary = try await makeEngine(storage: retryStorage).sync(tenantId: tenantId)
+        XCTAssertEqual(retrySummary.pushed, 1)
+        XCTAssertEqual(pushCalls, 1)
     }
 
     func testBackoffSkipsRecentlyFailedOperation() async throws {
@@ -465,15 +511,15 @@ private final class FakeSyncStorage: SyncLocalStoring, @unchecked Sendable {
     func markMutationFailed(
         idempotencyKey: String,
         error: String,
-        deadLetterAttempts: Int?
+        deadLettered: Bool
     ) throws {
         failed.append((idempotencyKey, error))
         pending = pending.map { item in
             guard item.idempotencyKey == idempotencyKey else { return item }
             var attempts = item.attempts
-            if let deadLetterAttempts {
-                attempts = max(attempts + 1, deadLetterAttempts)
-            } else if attempts < LocalStore.maxTransportRetryAttempts {
+            if deadLettered {
+                // Keep attempts as-is; dead-letter state is tracked separately.
+            } else if !item.deadLettered, attempts < 1_000_000 {
                 attempts += 1
             }
             return PendingOperationSnapshot(
@@ -486,7 +532,8 @@ private final class FakeSyncStorage: SyncLocalStoring, @unchecked Sendable {
                 attempts: attempts,
                 lastError: error,
                 tenantId: item.tenantId,
-                lastAttemptAt: Date()
+                lastAttemptAt: Date(),
+                deadLettered: deadLettered || item.deadLettered
             )
         }
     }

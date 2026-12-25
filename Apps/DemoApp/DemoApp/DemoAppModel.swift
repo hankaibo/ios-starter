@@ -35,7 +35,7 @@ final class DemoAppModel {
     var items: [DemoItem] = []
     var localFiles: [LocalFileRecord] = []
     var pendingCount = 0
-    var retryableOperationCount = 0
+    var deadLetterCount = 0
     var conflicts: [SyncConflictSnapshot] = []
     var syncSummary: SyncRunSummary?
     var isSyncing = false
@@ -185,7 +185,7 @@ final class DemoAppModel {
             localFiles = try fileUpload.records(tenantId: workspace.currentTenantId)
             let pending = try localStore.pendingOperations(tenantId: workspace.currentTenantId)
             pendingCount = pending.count
-            retryableOperationCount = pending.filter { $0.attempts > 0 }.count
+            deadLetterCount = pending.filter(\.deadLettered).count
             conflicts = try localStore.conflicts(tenantId: workspace.currentTenantId)
         } catch {
             statusMessage = "读取本地数据失败：\(error.localizedDescription)"
@@ -431,6 +431,16 @@ final class DemoAppModel {
             }
         } catch {
             statusMessage = "解决冲突失败：\(error.localizedDescription)"
+        }
+    }
+
+    func dismissSyncConflict(_ conflict: SyncConflictSnapshot) async {
+        guard let tenantId = workspace.currentTenantId else { return }
+        do {
+            try localStore.dismissConflict(conflictId: conflict.id, tenantId: tenantId)
+            reloadLocal()
+        } catch {
+            statusMessage = "忽略冲突失败：\(error.localizedDescription)"
         }
     }
 

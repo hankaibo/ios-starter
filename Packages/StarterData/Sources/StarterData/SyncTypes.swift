@@ -42,6 +42,8 @@ public struct PendingOperationSnapshot: Sendable, Identifiable {
     public let lastError: String?
     public let tenantId: UUID?
     public let lastAttemptAt: Date?
+    /// True only when the server explicitly rejected this change (dead letter).
+    public let deadLettered: Bool
 
     public var id: String { idempotencyKey }
 
@@ -55,7 +57,8 @@ public struct PendingOperationSnapshot: Sendable, Identifiable {
         attempts: Int,
         lastError: String?,
         tenantId: UUID?,
-        lastAttemptAt: Date? = nil
+        lastAttemptAt: Date? = nil,
+        deadLettered: Bool = false
     ) {
         self.idempotencyKey = idempotencyKey
         self.resource = resource
@@ -67,6 +70,7 @@ public struct PendingOperationSnapshot: Sendable, Identifiable {
         self.lastError = lastError
         self.tenantId = tenantId
         self.lastAttemptAt = lastAttemptAt
+        self.deadLettered = deadLettered
     }
 }
 
